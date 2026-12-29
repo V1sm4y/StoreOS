@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: storeos-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-storeos}
+      POSTGRES_USER: ${POSTGRES_USER:-storeos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-storeos}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - storeos_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER:-storeos}" -d "$${POSTGRES_DB:-storeos}"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  storeos_postgres_data:
