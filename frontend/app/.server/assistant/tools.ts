@@ -10,6 +10,7 @@ import {
 import {
   getInventoryBySku,
   getLowStockAlerts,
+  getSkuDemandMap,
 } from "../services/inventory";
 import {
   getOrderCounts,
@@ -63,15 +64,36 @@ const dateWindowArgsSchema = z
   .object({
     from: isoDateArgument,
     to: isoDateArgument,
+    lastDays: z.number().int().min(1).max(365).optional(),
+    previousPeriod: z.boolean().default(false),
   })
   .strict()
-  .refine(
-    (value) => {
-      if (!value.from || !value.to) return true;
-      return new Date(value.from).getTime() < new Date(value.to).getTime();
-    },
-    { message: "from must be before to.", path: ["from"] },
-  );
+  .superRefine((value, ctx) => {
+    if (
+      value.from &&
+      value.to &&
+      new Date(value.from).getTime() >= new Date(value.to).getTime()
+    ) {
+      ctx.addIssue({ code: "custom", message: "from must be before to.", path: ["from"] });
+    }
+    if (
+      value.lastDays !== undefined &&
+      (value.from !== undefined || value.to !== undefined)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Use either lastDays or explicit from/to dates, not both.",
+        path: ["lastDays"],
+      });
+    }
+    if (value.previousPeriod && value.lastDays === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: "previousPeriod requires lastDays.",
+        path: ["previousPeriod"],
+      });
+    }
+  });
 
 const lowStockArgsSchema = z
   .object({
@@ -126,6 +148,13 @@ const skuSalesArgsSchema = z
   })
   .strict();
 
+const topSellingSkusArgsSchema = z
+  .object({
+    lastDays: z.number().int().min(1).max(365).default(30),
+    limit: z.number().int().min(1).max(50).default(10),
+  })
+  .strict();
+
 const listProductsArgsSchema = z
   .object({
     search: z.string().trim().min(1).max(120).optional(),
@@ -145,6 +174,8 @@ const productDetailArgsSchema = z
   })
   .strict();
 
+const DAY_MS = 86_400_000;
+
 function resolveDateWindow(from?: string, to?: string): { fromDate?: Date; toDate?: Date } {
   const fromDate = parseDateParam(from, "from");
   const toDate = parseDateParam(to, "to");
@@ -152,6 +183,63 @@ function resolveDateWindow(from?: string, to?: string): { fromDate?: Date; toDat
     throw badRequest("from must be before to.");
   }
   return { fromDate, toDate };
+}
+
+function computeRelativeWindow(
+  lastDays: number,
+  previousPeriod: boolean,
+  now = new Date(),
+): { fromDate: Date; toDate: Date } {
+  const currentEnd = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  );
+  const currentStart = new Date(currentEnd.getTime() - lastDays * DAY_MS);
+  if (previousPeriod) {
+    const previousStart = new Date(currentStart.getTime() - lastDays * DAY_MS);
+    return { fromDate: previousStart, toDate: currentStart };
+  }
+  return { fromDate: currentStart, toDate: currentEnd };
+}
+
+interface ResolvedWindow {
+  fromDate?: Date;
+  toDate?: Date;
+  period: string;
+  lastDays: number | null;
+  previousPeriod: boolean;
+}
+
+function resolveWindow(
+  args: { from?: string; to?: string; lastDays?: number; previousPeriod: boolean },
+  now = new Date(),
+): ResolvedWindow {
+  if (args.lastDays !== undefined) {
+    const { fromDate, toDate } = computeRelativeWindow(
+      args.lastDays,
+      args.previousPeriod,
+      now,
+    );
+    return {
+      fromDate,
+      toDate,
+      period: args.previousPeriod
+        ? `previous ${args.lastDays} days`
+        : `last ${args.lastDays} days`,
+      lastDays: args.lastDays,
+      previousPeriod: args.previousPeriod,
+    };
+  }
+
+  const { fromDate, toDate } = resolveDateWindow(args.from, args.to);
+  const period =
+    fromDate && toDate
+      ? `custom range from ${fromDate.toISOString()} to ${toDate.toISOString()}`
+      : fromDate
+        ? `from ${fromDate.toISOString()} onward`
+        : toDate
+          ? `up to ${toDate.toISOString()}`
+          : "all stored orders";
+  return { fromDate, toDate, period, lastDays: null, previousPeriod: false };
 }
 
 interface ToolSpec {
@@ -164,20 +252,37 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_low_stock_alerts: {
     schema: lowStockArgsSchema,
     description:
-      "Get current Critical and Low stock SKUs with available units, 30-day units sold, average daily demand, days of cover, reorder point, supplier lead time and the service replenishment recommendation.",
-    run: async (client, store, args) =>
-      getLowStockAlerts(client, store.storeId, lowStockQuerySchema.parse(args)),
+      "Get current Critical and Low stock SKUs with a server-computed belowReorderPoint boolean (true when availableQuantity is below reorderPoint, false otherwise), available units, 30-day units sold, average daily demand, days of cover, reorder point, supplier lead time and the service replenishment recommendation. Use belowReorderPoint to decide if a SKU is below its reorder point; never compare numbers yourself.",
+    run: async (client, store, args) => {
+      const data = await getLowStockAlerts(
+        client,
+        store.storeId,
+        lowStockQuerySchema.parse(args),
+      );
+      return {
+        ...data,
+        rows: data.rows.map((row) => ({
+          ...row,
+          belowReorderPoint: row.availableQuantity < row.reorderPoint,
+        })),
+      };
+    },
   },
   get_inventory_by_sku: {
     schema: inventoryBySkuArgsSchema,
     description:
-      "Get current stock, reorder point, 30-day sales, days of cover and per-location quantities for one exact SKU.",
-    run: (client, store, args) =>
-      getInventoryBySku(
+      "Get current stock, reorder point, server-computed belowReorderPoint boolean, 30-day sales, days of cover and per-location quantities for one exact SKU. Use belowReorderPoint rather than comparing numbers yourself.",
+    run: async (client, store, args) => {
+      const data = await getInventoryBySku(
         client,
         store.storeId,
         inventoryBySkuArgsSchema.parse(args).sku,
-      ),
+      );
+      return {
+        ...data,
+        belowReorderPoint: data.availableQuantity < data.reorderPoint,
+      };
+    },
   },
   list_orders: {
     schema: listOrdersArgsSchema,
@@ -200,43 +305,74 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_order_counts: {
     schema: dateWindowArgsSchema,
     description:
-      "Count orders by payment status (paid, pending, refunded, total) and fulfillment status. Optional ISO dates: from is inclusive, to is exclusive. Omit dates for all stored orders.",
+      "Count orders by payment status (paid, pending, refunded, total) and fulfillment status over a server-computed period. Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays. Output includes period, from and to, which you must state/quote whenever reporting these counts.",
     run: async (client, store, args) => {
       const parsed = dateWindowArgsSchema.parse(args);
-      const { fromDate, toDate } = resolveDateWindow(parsed.from, parsed.to);
-      return getOrderCounts(client, store.storeId, fromDate, toDate);
+      const window = resolveWindow(parsed);
+      const counts = await getOrderCounts(
+        client,
+        store.storeId,
+        window.fromDate,
+        window.toDate,
+      );
+      return {
+        ...counts,
+        period: window.period,
+        from: window.fromDate?.toISOString() ?? null,
+        to: window.toDate?.toISOString() ?? null,
+        lastDays: window.lastDays,
+        previousPeriod: window.previousPeriod,
+        timezone: "UTC",
+      };
     },
   },
   get_revenue_total: {
     schema: dateWindowArgsSchema,
     description:
-      "Sum revenue of PAID orders for an optional date window (from inclusive, to exclusive; omit both for all stored orders). Returns revenue and currency.",
+      "Sum revenue of PAID orders over a server-computed period (in currency). This is the preferred tool for total revenue figures (use get_revenue_over_time only when a time series/trend is explicitly requested). Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays; omit all window arguments for all stored orders. Output includes period, from and to, which you must quote verbatim when reporting this revenue.",
     run: async (client, store, args) => {
       const parsed = dateWindowArgsSchema.parse(args);
-      const { fromDate, toDate } = resolveDateWindow(parsed.from, parsed.to);
+      const window = resolveWindow(parsed);
       const revenue = await getRevenueTotal(
         client,
         store.storeId,
-        fromDate,
-        toDate,
+        window.fromDate,
+        window.toDate,
       );
       return {
         revenue,
         currency: store.currency,
         financialStatus: "PAID",
-        from: fromDate?.toISOString() ?? null,
-        to: toDate?.toISOString() ?? null,
+        period: window.period,
+        from: window.fromDate?.toISOString() ?? null,
+        to: window.toDate?.toISOString() ?? null,
+        lastDays: window.lastDays,
+        previousPeriod: window.previousPeriod,
+        timezone: "UTC",
       };
     },
   },
   get_revenue_over_time: {
     schema: revenueOverTimeArgsSchema,
     description:
-      "Get paid revenue and order counts for 30d, 90d or 12m compared with the immediately preceding period, plus the bucketed revenue time series.",
+      "Get the bucketed paid revenue time series (daily/weekly/monthly trend points) and current-vs-previous totals for 30d, 90d or 12m. Use ONLY when the user explicitly asks for a trend, chart, or time-series breakdown; otherwise use get_revenue_total or get_order_counts. Includes exact server-computed from/to (and previousFrom/previousTo) dates, which must be quoted verbatim when reporting its figures.",
     run: async (client, store, args) => {
       const parsed = revenueOverTimeArgsSchema.parse(args);
-      const data = await getRevenueOverTime(client, store.storeId, parsed.range);
-      return { ...data, currency: store.currency };
+      const data = await getRevenueOverTime(
+        client,
+        store.storeId,
+        parsed.range,
+        new Date(),
+      );
+      return {
+        ...data,
+        currency: store.currency,
+        period: `last ${data.bounds.days} days`,
+        from: data.bounds.currentStart.toISOString(),
+        to: data.bounds.currentEnd.toISOString(),
+        previousFrom: data.bounds.previousStart.toISOString(),
+        previousTo: data.bounds.previousEnd.toISOString(),
+      };
     },
   },
   get_historical_sku_sales: {
@@ -245,6 +381,48 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
       "Get historical paid SKU unit sales and revenue aggregated into day, week or month buckets. Defaults to the last 90 days. Optional ISO dates: from inclusive, to exclusive.",
     run: async (client, store, args) =>
       getHistoricalSkuSales(client, store.storeId, salesHistoryQuerySchema.parse(args)),
+  },
+  top_selling_skus: {
+    schema: topSellingSkusArgsSchema,
+    description:
+      "Get top-selling SKUs for the last N days (lastDays, default 30, 1-365) with paid units sold (unitsSold) and paid revenue per SKU, aggregated and sorted by the server (unitsSold descending, then revenue descending, then SKU ascending) and capped to limit (default 10, max 50). Returns skus, currency and the server-computed from/to and period covering the figures. Keep the returned order; do not re-rank.",
+    run: async (client, store, args) => {
+      const parsed = topSellingSkusArgsSchema.parse(args);
+      const { fromDate, toDate } = computeRelativeWindow(parsed.lastDays, false);
+      const demandMap = await getSkuDemandMap(
+        client,
+        store.storeId,
+        fromDate,
+        toDate,
+      );
+      const skus = [...demandMap.values()]
+        .sort(
+          (a, b) =>
+            b.unitsSold - a.unitsSold ||
+            b.revenue - a.revenue ||
+            a.sku.localeCompare(b.sku),
+        )
+        .slice(0, parsed.limit)
+        .map((entry) => ({
+          sku: entry.sku,
+          productTitle: entry.productTitle,
+          variantTitle: entry.variantTitle,
+          unitsSold: entry.unitsSold,
+          revenue: entry.revenue,
+        }));
+
+      return {
+        from: fromDate.toISOString(),
+        to: toDate.toISOString(),
+        period: `last ${parsed.lastDays} days`,
+        lastDays: parsed.lastDays,
+        financialStatus: "PAID",
+        currency: store.currency,
+        sortBy: "unitsSold",
+        sortDirection: "desc",
+        skus,
+      };
+    },
   },
   list_products: {
     schema: listProductsArgsSchema,

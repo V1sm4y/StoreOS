@@ -21,6 +21,11 @@ const MAX_REQUEST_MESSAGES = 100;
 const MAX_TOOL_CALLS_PER_ROUND = 8;
 const GROQ_TIMEOUT_MS = 30_000;
 const MAX_COMPLETION_TOKENS = 1200;
+const MAX_RATE_LIMIT_RETRIES = 2;
+const DEFAULT_RATE_LIMIT_RETRY_MS = 2_000;
+const MIN_RATE_LIMIT_RETRY_MS = 500;
+const MAX_RATE_LIMIT_RETRY_MS = 30_000;
+const RATE_LIMIT_RETRY_BUFFER_MS = 250;
 
 const chatTurnSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -61,6 +66,7 @@ export interface MerchantAssistantDeps {
   fetchImpl?: typeof fetch;
   apiKey?: string;
   model?: string;
+  sleepImpl?: (ms: number) => Promise<void>;
 }
 
 export interface MerchantAssistantReply {
@@ -79,7 +85,13 @@ function buildSystemPrompt(store: StoreContext, now: Date): string {
     "Privacy rule: customer email addresses are excluded and redacted. Never ask for, reveal or guess customer email addresses.",
     "Read-only rule: you cannot create, edit, cancel, refund or restock orders, products, purchase orders or inventory. Never claim that any change was made.",
     "No-forecasting rule: do not make predictions or forecasts about future demand, revenue, sales or stockout dates. You may report current service-calculated fields returned by tools (such as daysOfCover or replenishmentRecommendation), labelled as current calculations rather than predictions.",
-    "Answer concisely and clearly for a busy store owner. State the time window and currency for money figures, and base every figure on the tool results.",
+    "Date-range rule: when the user asks about a relative period such as 'last 30 days', pass lastDays to get_revenue_total and get_order_counts (and pass previousPeriod: true together with lastDays for the immediately preceding period). Never compute, guess or hand-convert from/to dates yourself — the server computes them.",
+    "From/to quoting rule: whenever a reply states revenue or order counts, it must quote the exact from and to values returned by that tool result verbatim (for example: from \"2026-11-30T00:00:00.000Z\" to \"2026-12-30T00:00:00.000Z\", noting from is inclusive and to is exclusive). Never substitute dates you calculated yourself. If from or to is null, state that all stored orders are covered. For get_revenue_over_time figures, quote its from/to (and previousFrom/previousTo when quoting previous-period figures).",
+    "Order-count period rule: order counts must always state the period they cover using the tool's period, from and to fields. Never state an order count without stating its period and quoting from/to.",
+    "Top-SKU rule: for best-selling or top-selling SKUs use top_selling_skus. Its skus array is already sorted by the server — preserve that order rather than re-ranking, and quote its from and to and period when reporting its units and revenue.",
+    "Low-stock rule: decide whether a SKU is below its reorder point ONLY from the boolean belowReorderPoint field returned by tools (true = below reorder point, false = not below). Never compare availableQuantity with reorderPoint (or any other numbers) yourself, and never infer belowReorderPoint from stockStatus or daysOfCover. belowReorderPoint reflects current stock now, so do not label it with a sales date range.",
+    "Tool batching rule: when a question needs several independent tool lookups, request them together in a single turn rather than one tool per turn. Only make a follow-up tool call when it depends on an earlier result.",
+    "Answer concisely and clearly for a busy store owner. State the time window (quoting from/to as required above) and currency for money figures, and base every figure on the tool results.",
   ].join("\n");
 }
 
@@ -100,35 +112,66 @@ function parseToolArguments(
   }
 }
 
+function parseRetryAfterMs(header: string | null): number {
+  const seconds = header !== null ? Number(header) : Number.NaN;
+  const rawMs =
+    Number.isFinite(seconds) && seconds >= 0
+      ? Math.ceil(seconds * 1000) + RATE_LIMIT_RETRY_BUFFER_MS
+      : DEFAULT_RATE_LIMIT_RETRY_MS;
+  return Math.min(
+    MAX_RATE_LIMIT_RETRY_MS,
+    Math.max(MIN_RATE_LIMIT_RETRY_MS, rawMs),
+  );
+}
+
 async function callGroq(options: {
   fetchImpl: typeof fetch;
   apiKey: string;
   model: string;
   messages: GroqChatMessage[];
   forceNoTools?: boolean;
+  sleepImpl?: (ms: number) => Promise<void>;
 }): Promise<GroqCompletionResponse> {
-  let response: Response;
-  try {
-    response = await options.fetchImpl(GROQ_CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${options.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: options.model,
-        messages: options.messages,
-        tools: ASSISTANT_TOOL_DEFINITIONS,
-        tool_choice: options.forceNoTools ? "none" : "auto",
-        temperature: 0.2,
-        max_tokens: MAX_COMPLETION_TOKENS,
-      }),
-      signal: AbortSignal.timeout(GROQ_TIMEOUT_MS),
-    });
-  } catch {
+  const sleep =
+    options.sleepImpl ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let response: Response | null = null;
+
+  for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {
+    try {
+      response = await options.fetchImpl(GROQ_CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${options.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: options.model,
+          messages: options.messages,
+          tools: ASSISTANT_TOOL_DEFINITIONS,
+          tool_choice: options.forceNoTools ? "none" : "auto",
+          temperature: 0.2,
+          max_tokens: MAX_COMPLETION_TOKENS,
+        }),
+        signal: AbortSignal.timeout(GROQ_TIMEOUT_MS),
+      });
+    } catch {
+      throw new AppError(
+        502,
+        "Could not reach the model provider due to a network error or timeout. Please try again shortly.",
+      );
+    }
+
+    if (response.status !== 429 || attempt === MAX_RATE_LIMIT_RETRIES) {
+      break;
+    }
+    await sleep(parseRetryAfterMs(response.headers.get("retry-after")));
+  }
+
+  if (!response) {
     throw new AppError(
       502,
-      "Could not reach the model provider due to a network error or timeout. Please try again shortly.",
+      "Merchant AI did not receive a response. Please try again shortly.",
     );
   }
 
@@ -234,6 +277,7 @@ export async function runMerchantAssistant(
       apiKey,
       model,
       messages: apiMessages,
+      sleepImpl: deps.sleepImpl,
     });
     const message = completion.choices?.[0]?.message;
     if (!message) {
@@ -308,6 +352,7 @@ export async function runMerchantAssistant(
       model,
       messages: apiMessages,
       forceNoTools: true,
+      sleepImpl: deps.sleepImpl,
     });
     finalContent = extractTextContent(finalCompletion.choices?.[0]?.message);
   }

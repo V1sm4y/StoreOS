@@ -5,7 +5,10 @@ import {
   DEFAULT_GROQ_MODEL,
   MAX_TOOL_ROUNDS,
 } from "../app/.server/assistant/chat";
-import { executeAssistantTool } from "../app/.server/assistant/tools";
+import {
+  ASSISTANT_TOOL_DEFINITIONS,
+  executeAssistantTool,
+} from "../app/.server/assistant/tools";
 import type { DatabaseClient } from "../app/.server/db/prisma";
 import { getDemoStoreContext } from "../app/.server/db/tenant";
 import { AppError } from "../app/.server/errors";
@@ -617,8 +620,24 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
       pending: 1,
       refunded: 0,
       byFulfillment: { UNFULFILLED: 2, FULFILLED: 1 },
+      period: "all stored orders",
+      from: null,
+      to: null,
+      lastDays: null,
+      previousPeriod: false,
+      timezone: "UTC",
     });
     assertNoEmailsOrRivalData(counts);
+
+    const topSelling = await executeAssistantTool("top_selling_skus", {}, client);
+    assert.equal(topSelling.isError, false);
+    const topSellingOutput = topSelling.output as Row;
+    assert.equal(topSellingOutput.lastDays, 30);
+    assert.deepEqual(
+      topSellingOutput.skus.map((s: Row) => ({ sku: s.sku, unitsSold: s.unitsSold, revenue: s.revenue })),
+      [{ sku: "DEMO-SKU-1", unitsSold: 5, revenue: 110 }],
+    );
+    assertNoEmailsOrRivalData(topSelling);
 
     const revenueTotal = await executeAssistantTool("get_revenue_total", {}, client);
     assert.equal(revenueTotal.isError, false);
@@ -671,6 +690,12 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
     );
     assert.equal(rivalProductDetail.isError, true);
     assertNoEmailsOrRivalData(rivalProductDetail.output);
+
+    const rivalLowStock = await executeAssistantTool("get_low_stock_alerts", { limit: 50 }, client);
+    assert.equal((rivalLowStock.output as Row).rows.length, 1);
+    assert.equal((rivalLowStock.output as Row).rows[0].belowReorderPoint, true);
+    assert.equal(bySkuOutput.belowReorderPoint, true);
+    assertNoEmailsOrRivalData(rivalLowStock);
   });
 
   it("never returns rival data or rival query scoping for any Prisma call", async () => {
@@ -684,6 +709,7 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
       ["get_revenue_total", {}],
       ["get_revenue_over_time", { range: "12m" }],
       ["get_historical_sku_sales", {}],
+      ["top_selling_skus", { lastDays: 30, limit: 10 }],
       ["list_products", {}],
       ["get_product_detail", { identifier: "prod_demo" }],
     ];
@@ -731,6 +757,19 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
       ["get_order_detail", { orderId: "" }],
       ["get_revenue_total", { from: "2026-12-10", to: "2026-12-01" }],
       ["get_revenue_total", { from: "not-a-date" }],
+      ["get_revenue_total", { lastDays: 0 }],
+      ["get_revenue_total", { lastDays: 366 }],
+      ["get_revenue_total", { lastDays: 30, from: "2026-12-01" }],
+      ["get_revenue_total", { previousPeriod: true }],
+      ["get_order_counts", { lastDays: 2.5 }],
+      ["get_order_counts", { previousPeriod: true, to: "2026-12-01" }],
+      ["get_order_counts", { lastDays: 30, to: "2026-12-05" }],
+      ["top_selling_skus", { lastDays: 0 }],
+      ["top_selling_skus", { lastDays: -10 }],
+      ["top_selling_skus", { lastDays: 500 }],
+      ["top_selling_skus", { limit: 0 }],
+      ["top_selling_skus", { limit: 51 }],
+      ["top_selling_skus", { storeId: RIVAL_STORE_ID }],
       ["get_order_counts", { extraField: true }],
       ["get_revenue_over_time", { range: "7d" }],
       ["get_historical_sku_sales", { granularity: "hour" }],
@@ -940,7 +979,7 @@ describe("Merchant AI chat loop, privacy and error handling", () => {
     for (const testCase of cases) {
       const fetchImpl: typeof fetch = () => testCase.response();
       await assert.rejects(
-        () => runMerchantAssistant(userInput, { client, fetchImpl, apiKey: "test-key" }),
+        () => runMerchantAssistant(userInput, { client, fetchImpl, apiKey: "test-key", sleepImpl: async () => {} }),
         (error: unknown) => {
           assert.ok(error instanceof AppError);
           assert.equal(error.status, testCase.status);
@@ -1022,5 +1061,537 @@ describe("Merchant AI chat loop, privacy and error handling", () => {
       if (originalKey === undefined) delete process.env.GROQ_API_KEY;
       else process.env.GROQ_API_KEY = originalKey;
     }
+  });
+});
+
+const DAY_MS = 86_400_000;
+
+function addExtraLineOrder(
+  fixture: Fixture,
+  options: {
+    sku: string;
+    productTitle: string;
+    daysAgoValue: number;
+    quantity: number;
+    totalPrice: number;
+    financialStatus?: string;
+    storeId?: string;
+  },
+) {
+  const index = fixture.order.length + 1000;
+  const orderId = `ord_extra_${index}`;
+  const storeId = options.storeId ?? DEMO_STORE_ID;
+  fixture.order.push({
+    id: orderId,
+    storeId,
+    orderNumber: `NLG-9${index}`,
+    customerName: "Extra Buyer",
+    customerEmail: "extra.buyer@example.com",
+    placedAt: daysAgo(options.daysAgoValue),
+    totalAmount: options.totalPrice,
+    subtotalAmount: options.totalPrice,
+    discountAmount: 0,
+    shippingAmount: 0,
+    taxAmount: 0,
+    currency: "USD",
+    fulfillmentStatus: "FULFILLED",
+    financialStatus: options.financialStatus ?? "PAID",
+    channel: "Online",
+  });
+  fixture.orderLineItem.push({
+    id: `li_extra_${index}`,
+    storeId,
+    orderId,
+    variantId: "var_demo",
+    sku: options.sku,
+    productTitle: options.productTitle,
+    variantTitle: "Default",
+    quantity: options.quantity,
+    unitPrice: options.totalPrice / options.quantity,
+    totalPrice: options.totalPrice,
+    unitCost: 5,
+  });
+}
+
+function addExtraStockVariant(
+  fixture: Fixture,
+  options: { sku: string; available: number; reorderPoint: number },
+) {
+  const index = fixture.product.length + 1000;
+  const productId = `prod_extra_${index}`;
+  const variantId = `var_extra_${index}`;
+  fixture.product.push({
+    id: productId,
+    storeId: DEMO_STORE_ID,
+    supplierId: "sup_demo",
+    title: `Extra ${options.sku}`,
+    handle: `extra-${options.sku.toLowerCase()}`,
+    description: "Extra stock test item",
+    category: "Outdoors",
+    status: "ACTIVE",
+    createdAt: daysAgo(100),
+  });
+  fixture.productVariant.push({
+    id: variantId,
+    storeId: DEMO_STORE_ID,
+    productId,
+    sku: options.sku,
+    title: "Default",
+    price: 20,
+    cost: 5,
+    createdAt: daysAgo(100),
+  });
+  fixture.inventoryLevel.push({
+    id: `lvl_extra_${index}`,
+    storeId: DEMO_STORE_ID,
+    variantId,
+    locationId: "loc_demo",
+    available: options.available,
+    reserved: 0,
+    reorderPoint: options.reorderPoint,
+  });
+}
+
+describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () => {
+  it("computes lastDays and previousPeriod on the server and passes exact from/to to revenue and order-count queries", async () => {
+    const fixture = createFixture();
+    addExtraLineOrder(fixture, {
+      sku: "DEMO-SKU-1",
+      productTitle: "Old order",
+      daysAgoValue: 80,
+      quantity: 5,
+      totalPrice: 500,
+      financialStatus: "PAID",
+    });
+    const { client, calls } = createStatefulClient(fixture);
+
+    const currentRevenueResult = await executeAssistantTool("get_revenue_total", { lastDays: 30 }, client);
+    assert.equal(currentRevenueResult.isError, false);
+    const currentRevenue = currentRevenueResult.output as Row;
+    assert.equal(currentRevenue.revenue, 120);
+    assert.equal(currentRevenue.period, "last 30 days");
+    assert.equal(currentRevenue.lastDays, 30);
+    assert.equal(currentRevenue.previousPeriod, false);
+    assert.equal(typeof currentRevenue.from, "string");
+    assert.equal(typeof currentRevenue.to, "string");
+    assert.ok(currentRevenue.from.endsWith("T00:00:00.000Z"));
+    assert.ok(currentRevenue.to.endsWith("T00:00:00.000Z"));
+    const currentFromMs = new Date(currentRevenue.from).getTime();
+    const currentToMs = new Date(currentRevenue.to).getTime();
+    assert.equal(currentToMs - currentFromMs, 30 * DAY_MS);
+
+    const aggregates = calls.filter((c) => c.model === "order" && c.operation === "aggregate");
+    assert.equal(aggregates.length, 1);
+    assert.deepEqual(aggregates[0].args.where, {
+      storeId: DEMO_STORE_ID,
+      financialStatus: "PAID",
+      placedAt: { gte: new Date(currentRevenue.from), lt: new Date(currentRevenue.to) },
+    });
+
+    const previousRevenueResult = await executeAssistantTool(
+      "get_revenue_total",
+      { lastDays: 30, previousPeriod: true },
+      client,
+    );
+    assert.equal(previousRevenueResult.isError, false);
+    const previousRevenue = previousRevenueResult.output as Row;
+    assert.equal(previousRevenue.revenue, 80);
+    assert.equal(previousRevenue.period, "previous 30 days");
+    assert.equal(previousRevenue.previousPeriod, true);
+    assert.equal(previousRevenue.lastDays, 30);
+    const prevFromMs = new Date(previousRevenue.from).getTime();
+    const prevToMs = new Date(previousRevenue.to).getTime();
+    assert.equal(prevToMs - prevFromMs, 30 * DAY_MS);
+    assert.ok(Math.abs(prevToMs - currentFromMs) < DAY_MS, "previous period to should abut current from");
+    assert.ok(Math.abs(prevFromMs - (prevToMs - 30 * DAY_MS)) < 1000);
+
+    const currentCountsResult = await executeAssistantTool("get_order_counts", { lastDays: 30 }, client);
+    assert.equal(currentCountsResult.isError, false);
+    const currentCounts = currentCountsResult.output as Row;
+    assert.equal(currentCounts.period, "last 30 days");
+    assert.equal(currentCounts.total, 2);
+    assert.equal(currentCounts.paid, 1);
+    assert.equal(currentCounts.pending, 1);
+    assert.deepEqual(currentCounts.byFulfillment, { UNFULFILLED: 2 });
+    assert.equal(currentCounts.previousPeriod, false);
+    assert.equal(currentCounts.lastDays, 30);
+
+    const previousCountsResult = await executeAssistantTool(
+      "get_order_counts",
+      { lastDays: 30, previousPeriod: true },
+      client,
+    );
+    assert.equal(previousCountsResult.isError, false);
+    const previousCounts = previousCountsResult.output as Row;
+    assert.equal(previousCounts.period, "previous 30 days");
+    assert.equal(previousCounts.total, 1);
+    assert.equal(previousCounts.paid, 1);
+    assert.equal(previousCounts.pending, 0);
+    assert.deepEqual(previousCounts.byFulfillment, { FULFILLED: 1 });
+    assert.equal(previousCounts.previousPeriod, true);
+
+    const countFindManyCalls = calls.filter(
+      (c) => c.model === "order" && c.operation === "findMany" && c.args.select?.financialStatus === true,
+    );
+    assert.equal(countFindManyCalls.length, 2);
+    for (const [index, output] of [currentCounts, previousCounts].entries()) {
+      const placedAt = countFindManyCalls[index].args.where.placedAt;
+      assert.deepEqual(placedAt, {
+        gte: new Date(output.from as string),
+        lt: new Date(output.to as string),
+      });
+    }
+
+    const explicitFrom = daysAgo(3).toISOString();
+    const explicitTo = daysAgo(1).toISOString();
+    const explicitResult = await executeAssistantTool(
+      "get_revenue_total",
+      { from: explicitFrom, to: explicitTo },
+      client,
+    );
+    const explicitOutput = explicitResult.output as Row;
+    assert.equal(explicitOutput.revenue, 120);
+    assert.equal(explicitOutput.from, explicitFrom);
+    assert.equal(explicitOutput.to, explicitTo);
+    assert.equal(explicitOutput.lastDays, null);
+    assert.equal(explicitOutput.previousPeriod, false);
+
+    const allTimeCounts = (await executeAssistantTool("get_order_counts", {}, client)).output as Row;
+    assert.equal(allTimeCounts.total, 4);
+    assert.equal(allTimeCounts.from, null);
+    assert.equal(allTimeCounts.to, null);
+    assert.equal(allTimeCounts.period, "all stored orders");
+
+    const overTime = (await executeAssistantTool("get_revenue_over_time", { range: "30d" }, client)).output as Row;
+    assert.equal(typeof overTime.from, "string");
+    assert.equal(typeof overTime.to, "string");
+    assert.equal(typeof overTime.previousFrom, "string");
+    assert.equal(typeof overTime.previousTo, "string");
+    assert.equal(new Date(overTime.to).getTime() - new Date(overTime.from).getTime(), 30 * DAY_MS);
+    assert.equal(overTime.previousTo, overTime.from);
+    assertNoEmailsOrRivalData([currentRevenue, previousRevenue, currentCounts, previousCounts, overTime]);
+
+    const schemaByName = new Map(
+      ASSISTANT_TOOL_DEFINITIONS.map((def) => [def.function.name, def.function.parameters as Row]),
+    );
+    for (const toolName of ["get_revenue_total", "get_order_counts"]) {
+      const properties = schemaByName.get(toolName)?.properties as Row;
+      assert.ok(properties.lastDays, `${toolName} schema missing lastDays`);
+      assert.ok(properties.previousPeriod, `${toolName} schema missing previousPeriod`);
+    }
+    assert.ok(schemaByName.has("top_selling_skus"));
+  });
+
+  it("passes from/to and belowReorderPoint through chat and instructs verbatim quoting and period rules", async () => {
+    const { client } = createStatefulClient(createFixture());
+    const bodies: Row[] = [];
+
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return makeGroqResponse({
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "t-rev", type: "function", function: { name: "get_revenue_total", arguments: JSON.stringify({ lastDays: 14 }) } },
+            { id: "t-ord", type: "function", function: { name: "get_order_counts", arguments: JSON.stringify({ lastDays: 14, previousPeriod: true }) } },
+            { id: "t-low", type: "function", function: { name: "get_low_stock_alerts", arguments: "{}" } },
+          ],
+        });
+      }
+
+      const toolMessages = body.messages.filter((m: Row) => m.role === "tool");
+      assert.equal(toolMessages.length, 3);
+      const parsedById = Object.fromEntries(toolMessages.map((m: Row) => [m.tool_call_id, JSON.parse(m.content)])) as Row;
+      const rev = parsedById["t-rev"];
+      const ord = parsedById["t-ord"];
+      const low = parsedById["t-low"];
+      assert.ok(rev.from && rev.to && rev.period === "last 14 days");
+      assert.ok(ord.from && ord.to && ord.period === "previous 14 days");
+      assert.equal(typeof low.rows[0].belowReorderPoint, "boolean");
+
+      const modelReply =
+        `Paid revenue for the ${rev.period} (from ${rev.from} to ${rev.to}) was $${rev.revenue} ${rev.currency}. ` +
+        `Order counts for the ${ord.period} (from ${ord.from} to ${ord.to}) were ${ord.total} total, ${ord.paid} paid. ` +
+        `SKU ${low.rows[0].sku} below reorder point (server flag belowReorderPoint=${low.rows[0].belowReorderPoint}).`;
+      return makeGroqResponse({ role: "assistant", content: modelReply });
+    };
+
+    const reply = await runMerchantAssistant(
+      { messages: [{ role: "user", content: "Revenue last 14 days vs prior period orders and low stock" }] },
+      { client, fetchImpl, apiKey: "test-key" },
+    );
+
+    assert.equal(bodies.length, 2);
+    const systemPrompt = bodies[0].messages[0].content as string;
+    assert.match(systemPrompt, /lastDays/);
+    assert.match(systemPrompt, /previousPeriod/);
+    assert.match(systemPrompt, /quote the exact from and to values returned by that tool result verbatim/i);
+    assert.match(systemPrompt, /order counts must always state the period they cover/i);
+    assert.match(systemPrompt, /ONLY from the boolean belowReorderPoint/);
+    assert.match(systemPrompt, /Never compare availableQuantity with reorderPoint/i);
+    assert.ok(bodies[0].tools.some((t: Row) => t.function.name === "top_selling_skus"));
+    assert.match(systemPrompt, /request them together in a single turn/i);
+
+    const sentToolMessages = bodies[1].messages.filter((m: Row) => m.role === "tool");
+    for (const msg of sentToolMessages) {
+      const parsed = JSON.parse(msg.content);
+      if (parsed.from) assert.ok(reply.content.includes(parsed.from));
+      if (parsed.to) assert.ok(reply.content.includes(parsed.to));
+    }
+    assert.ok(reply.content.includes("previous 14 days"));
+    assert.ok(reply.content.includes("last 14 days"));
+    assertNoEmailsOrRivalData(reply);
+  });
+
+  it("returns server-computed belowReorderPoint independent of stockStatus for low-stock and SKU tools", async () => {
+    const fixture = createFixture();
+    addExtraStockVariant(fixture, { sku: "SKU-ABOVE-RP", available: 20, reorderPoint: 2 });
+    addExtraLineOrder(fixture, {
+      sku: "SKU-ABOVE-RP",
+      productTitle: "Above reorder point",
+      daysAgoValue: 5,
+      quantity: 40,
+      totalPrice: 400,
+      financialStatus: "PAID",
+    });
+    addExtraStockVariant(fixture, { sku: "SKU-EQUAL-RP", available: 10, reorderPoint: 10 });
+    addExtraLineOrder(fixture, {
+      sku: "SKU-EQUAL-RP",
+      productTitle: "Equal to reorder point",
+      daysAgoValue: 5,
+      quantity: 40,
+      totalPrice: 400,
+      financialStatus: "PAID",
+    });
+    const { client } = createStatefulClient(fixture);
+
+    const alerts = await executeAssistantTool("get_low_stock_alerts", { limit: 50 }, client);
+    assert.equal(alerts.isError, false);
+    const rows = (alerts.output as Row).rows as Row[];
+    const bySku = new Map(rows.map((row) => [row.sku as string, row]));
+
+    assert.ok(bySku.has("SKU-ABOVE-RP"));
+    assert.ok(bySku.has("SKU-EQUAL-RP"));
+    assert.equal(bySku.get("DEMO-SKU-1")?.belowReorderPoint, true);
+    assert.equal(bySku.get("SKU-ABOVE-RP")?.stockStatus, "Low stock");
+    assert.equal(bySku.get("SKU-ABOVE-RP")?.belowReorderPoint, false);
+    assert.equal(bySku.get("SKU-EQUAL-RP")?.stockStatus, "Critical");
+    assert.equal(bySku.get("SKU-EQUAL-RP")?.belowReorderPoint, false);
+
+    for (const row of rows) {
+      assert.equal(typeof row.belowReorderPoint, "boolean");
+      assert.equal(row.belowReorderPoint, row.availableQuantity < row.reorderPoint);
+    }
+
+    const singleAbove = await executeAssistantTool("get_inventory_by_sku", { sku: "SKU-ABOVE-RP" }, client);
+    assert.equal((singleAbove.output as Row).belowReorderPoint, false);
+    const singleBelow = await executeAssistantTool("get_inventory_by_sku", { sku: "DEMO-SKU-1" }, client);
+    assert.equal((singleBelow.output as Row).belowReorderPoint, true);
+    assertNoEmailsOrRivalData([alerts, singleAbove, singleBelow]);
+  });
+
+  it("top_selling_skus aggregates paid units and revenue per SKU over lastDays and sorts on the server", async () => {
+    const fixture = createFixture();
+    addExtraLineOrder(fixture, {
+      sku: "TOP-B",
+      productTitle: "Top B",
+      daysAgoValue: 4,
+      quantity: 30,
+      totalPrice: 900,
+      financialStatus: "PAID",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-A",
+      productTitle: "Top A",
+      daysAgoValue: 3,
+      quantity: 20,
+      totalPrice: 400,
+      financialStatus: "PAID",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-A",
+      productTitle: "Top A",
+      daysAgoValue: 6,
+      quantity: 10,
+      totalPrice: 200,
+      financialStatus: "PAID",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-C",
+      productTitle: "Top C",
+      daysAgoValue: 7,
+      quantity: 5,
+      totalPrice: 250,
+      financialStatus: "PAID",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-C",
+      productTitle: "Top C",
+      daysAgoValue: 3,
+      quantity: 100,
+      totalPrice: 5000,
+      financialStatus: "PENDING",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-C",
+      productTitle: "Top C",
+      daysAgoValue: 4,
+      quantity: 200,
+      totalPrice: 7000,
+      financialStatus: "REFUNDED",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "TOP-C",
+      productTitle: "Top C",
+      daysAgoValue: 20,
+      quantity: 50,
+      totalPrice: 2500,
+      financialStatus: "PAID",
+    });
+    addExtraLineOrder(fixture, {
+      sku: "AAA-TIE",
+      productTitle: "Tie SKU",
+      daysAgoValue: 4,
+      quantity: 5,
+      totalPrice: 250,
+      financialStatus: "PAID",
+    });
+    const { client, calls } = createStatefulClient(fixture);
+
+    const last10Result = await executeAssistantTool("top_selling_skus", { lastDays: 10, limit: 10 }, client);
+    assert.equal(last10Result.isError, false);
+    const last10 = last10Result.output as Row;
+    assert.equal(last10.period, "last 10 days");
+    assert.equal(last10.lastDays, 10);
+    assert.equal(last10.currency, "USD");
+    assert.equal(last10.financialStatus, "PAID");
+    assert.equal(typeof last10.from, "string");
+    assert.equal(typeof last10.to, "string");
+    assert.equal(new Date(last10.to).getTime() - new Date(last10.from).getTime(), 10 * DAY_MS);
+    assert.deepEqual(
+      last10.skus.map((s: Row) => ({ sku: s.sku, unitsSold: s.unitsSold, revenue: s.revenue })),
+      [
+        { sku: "TOP-B", unitsSold: 30, revenue: 900 },
+        { sku: "TOP-A", unitsSold: 30, revenue: 600 },
+        { sku: "AAA-TIE", unitsSold: 5, revenue: 250 },
+        { sku: "TOP-C", unitsSold: 5, revenue: 250 },
+        { sku: "DEMO-SKU-1", unitsSold: 5, revenue: 110 },
+      ],
+    );
+
+    const lineItemQueries = calls.filter((c) => c.model === "orderLineItem" && c.operation === "findMany");
+    assert.equal(lineItemQueries.length, 1);
+    const liWhere = lineItemQueries[0].args.where;
+    assert.equal(liWhere.storeId, DEMO_STORE_ID);
+    assert.deepEqual(liWhere.order, {
+      storeId: DEMO_STORE_ID,
+      placedAt: { gte: new Date(last10.from), lt: new Date(last10.to) },
+      financialStatus: "PAID",
+    });
+
+    const last30 = (await executeAssistantTool("top_selling_skus", { lastDays: 30 }, client)).output as Row;
+    assert.deepEqual(
+      last30.skus.map((s: Row) => ({ sku: s.sku, unitsSold: s.unitsSold, revenue: s.revenue })),
+      [
+        { sku: "TOP-C", unitsSold: 55, revenue: 2750 },
+        { sku: "TOP-B", unitsSold: 30, revenue: 900 },
+        { sku: "TOP-A", unitsSold: 30, revenue: 600 },
+        { sku: "AAA-TIE", unitsSold: 5, revenue: 250 },
+        { sku: "DEMO-SKU-1", unitsSold: 5, revenue: 110 },
+      ],
+    );
+
+    const top2 = (await executeAssistantTool("top_selling_skus", { lastDays: 10, limit: 2 }, client)).output as Row;
+    assert.deepEqual(top2.skus.map((s: Row) => s.sku), ["TOP-B", "TOP-A"]);
+
+    const defaults = (await executeAssistantTool("top_selling_skus", {}, client)).output as Row;
+    assert.equal(defaults.lastDays, 30);
+    assert.equal(defaults.period, "last 30 days");
+    assert.equal(new Date(defaults.to).getTime() - new Date(defaults.from).getTime(), 30 * DAY_MS);
+
+    assertNoEmailsOrRivalData([last10Result, last30, top2, defaults]);
+  });
+
+  it("retries transient Groq 429 responses using retry-after and surfaces 429 after retry budget", async () => {
+    const { client } = createStatefulClient(createFixture());
+    const userInput = { messages: [{ role: "user", content: "Revenue last 30 days" }] };
+
+    let attempt = 0;
+    const sleeps: number[] = [];
+    const recoverFetch: typeof fetch = async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "1" },
+        });
+      }
+      return makeGroqResponse({ role: "assistant", content: "Recovered after rate limit." });
+    };
+    const recovered = await runMerchantAssistant(userInput, {
+      client,
+      fetchImpl: recoverFetch,
+      apiKey: "test-key",
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assert.equal(recovered.content, "Recovered after rate limit.");
+    assert.equal(attempt, 2);
+    assert.deepEqual(sleeps, [1250]);
+
+    let persistentAttempts = 0;
+    const persistentSleeps: number[] = [];
+    const persistentFetch: typeof fetch = async () => {
+      persistentAttempts += 1;
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "retry-after": "0.05" },
+      });
+    };
+    await assert.rejects(
+      () =>
+        runMerchantAssistant(userInput, {
+          client,
+          fetchImpl: persistentFetch,
+          apiKey: "test-key",
+          sleepImpl: async (ms) => {
+            persistentSleeps.push(ms);
+          },
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof AppError);
+        assert.equal(error.status, 429);
+        assert.match(error.message, /rate-limited/i);
+        return true;
+      },
+    );
+    assert.equal(persistentAttempts, 3);
+    assert.deepEqual(persistentSleeps, [500, 500]);
+
+    const cappedSleeps: number[] = [];
+    let cappedAttempts = 0;
+    const longRetryAfterFetch: typeof fetch = async () => {
+      cappedAttempts += 1;
+      if (cappedAttempts === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "29" },
+        });
+      }
+      return makeGroqResponse({ role: "assistant", content: "Recovered after long rate limit." });
+    };
+    const capped = await runMerchantAssistant(userInput, {
+      client,
+      fetchImpl: longRetryAfterFetch,
+      apiKey: "test-key",
+      sleepImpl: async (ms) => {
+        cappedSleeps.push(ms);
+      },
+    });
+    assert.equal(capped.content, "Recovered after long rate limit.");
+    assert.deepEqual(cappedSleeps, [29250]);
   });
 });

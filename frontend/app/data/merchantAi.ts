@@ -16,9 +16,9 @@ export const initialChatMessages: ChatMessage[] = [
 ];
 
 export const suggestedQuestions = [
-  "Which SKUs are low on stock right now?",
+  "Which SKUs are below their reorder point right now?",
   "Summarize revenue and orders for the last 30 days",
-  "How many orders are paid, pending or refunded?",
+  "What are the top 5 selling SKUs over the last 30 days?",
   "Show the 10 most recent orders and their fulfillment status",
 ];
 
