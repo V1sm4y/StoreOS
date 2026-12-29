@@ -1,0 +1,34 @@
+{
+  "label": "SAMPLE STORE POLICY - fictional sample data for the StoreOS demo store only",
+  "isSamplePolicy": true,
+  "storeName": "Northline Goods Demo",
+  "supportContact": {
+    "email": "support@northline-demo.example.com",
+    "hours": "Monday to Friday, 9:00 AM to 5:00 PM (sample support hours)",
+    "guidance": "Contact store support at this email for anything about a specific order, including order status, tracking, changes, cancellations, returns of an existing purchase or refunds."
+  },
+  "shipping": {
+    "summary": "Sample shipping policy: standard shipping is free on orders of $75 or more, and $6 otherwise. Express shipping is a flat $14.",
+    "options": [
+      {
+        "name": "Standard shipping",
+        "rate": "Free on orders of $75 or more, otherwise $6 flat rate (sample rates)",
+        "timeframe": "3-5 business days after dispatch (sample estimate, not a guaranteed delivery date)"
+      },
+      {
+        "name": "Express shipping",
+        "rate": "$14 flat rate (sample rate)",
+        "timeframe": "1-2 business days after dispatch (sample estimate, not a guaranteed delivery date)"
+      }
+    ],
+    "regions": "Sample policy: ships within the United States only. International shipping is not offered in this sample policy.",
+    "deliveryNote": "All timeframes are general estimates from dispatch only. Never treat them as guaranteed delivery dates. For tracking or dispatch details on a specific purchase, contact the store support email."
+  },
+  "returns": {
+    "windowDays": 30,
+    "summary": "Sample return policy: returns are accepted within 30 days of delivery for items in original condition with tags attached.",
+    "exclusions": "Sample exclusions: gift cards, worn or washed items, and items marked final sale cannot be returned.",
+    "refundTimeframe": "Sample policy: approved refunds go back to the original payment method within 5-10 business days after the returned item is received and inspected.",
+    "howToStart": "To start a return or exchange for a purchase, contact the store support email from supportContact. This chat cannot process returns or refunds."
+  }
+}

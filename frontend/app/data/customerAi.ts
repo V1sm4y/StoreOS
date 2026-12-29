@@ -1,5 +1,49 @@
 import type { ConversationAnalyticPoint, KnowledgeSource } from "./types";
 
+export const SHOPPER_MAX_MESSAGE_LENGTH = 400;
+export const SHOPPER_MAX_HISTORY_MESSAGES = 8;
+export const SHOPPER_MAX_REQUEST_MESSAGES = 24;
+export const SHOPPER_MAX_TOOL_ROUNDS = 3;
+export const SHOPPER_MAX_TOOL_CALLS_PER_ROUND = 4;
+export const SHOPPER_MAX_TOTAL_RETRY_WAIT_MS = 30_000;
+export const SHOPPER_RATE_LIMIT_WINDOW_MS = 60_000;
+export const SHOPPER_RATE_LIMIT_MAX_REQUESTS = 15;
+
+export interface ShopperToolResult {
+  toolName: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  output: unknown;
+  isError?: boolean;
+}
+
+export interface ShopperChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  toolResults?: ShopperToolResult[];
+}
+
+export const SHOPPER_WELCOME_MESSAGE_ID = "shopper-msg-welcome";
+
+export const initialShopperMessages: ShopperChatMessage[] = [
+  {
+    id: SHOPPER_WELCOME_MESSAGE_ID,
+    role: "assistant",
+    content:
+      "Hi! I'm the shopper assistant for the Northline Goods demo store. I can help you browse active products, check price and in-stock availability, and answer shipping or return questions from our sample policy. For questions about an existing order, I can direct you to store support.",
+    timestamp: "",
+  },
+];
+
+export const shopperSuggestedQuestions = [
+  "What outdoor gear do you have in stock?",
+  "What are your shipping options and timeframes?",
+  "What is your return policy?",
+  "Where is my order?",
+];
+
 export const knowledgeSources: KnowledgeSource[] = [
   {
     id: "ks-1",
