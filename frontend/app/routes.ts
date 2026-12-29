@@ -23,4 +23,5 @@ export default [
   route("api/orders", "routes/api/orders.ts"),
   route("api/orders/:id", "routes/api/orders.$id.ts"),
   route("api/sales/history", "routes/api/sales.history.ts"),
+  route("api/merchant-ai", "routes/api/merchant-ai.ts"),
 ] satisfies RouteConfig;

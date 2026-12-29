@@ -25,6 +25,25 @@ export function resolveStoreContext(
   return getStoreContext(input, client);
 }
 
+export async function getDemoStoreContext(
+  client: DatabaseClient = prisma,
+): Promise<StoreContext> {
+  const store = await client.store.findFirst({
+    where: { slug: DEMO_STORE_SLUG },
+  });
+  if (!store) {
+    throw notFound("Demo store not found. Run the seed before using Merchant AI.");
+  }
+
+  return {
+    storeId: store.id,
+    slug: store.slug,
+    name: store.name,
+    currency: store.currency,
+    isSimulated: store.isSimulated,
+  };
+}
+
 export async function getStoreContext(
   input: { storeId?: string; storeSlug?: string },
   client: DatabaseClient = prisma,

@@ -98,8 +98,9 @@ export interface ForecastScenario {
 export interface ChatToolResult {
   toolName: string;
   description: string;
-  parameters: Record<string, string | number | boolean>;
-  simulatedOutput: Record<string, unknown>;
+  parameters: Record<string, unknown>;
+  output: unknown;
+  isError?: boolean;
 }
 
 export interface ChatMessage {
@@ -107,7 +108,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   timestamp: string;
-  toolResult?: ChatToolResult;
+  toolResults?: ChatToolResult[];
 }
 
 export interface KnowledgeSource {
