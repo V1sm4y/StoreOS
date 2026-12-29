@@ -424,8 +424,10 @@ export default function CustomerAi() {
             <p className="mt-1">
               Short messages (max {SHOPPER_MAX_MESSAGE_LENGTH} characters),
               capped history ({SHOPPER_MAX_HISTORY_MESSAGES} turns), per-IP rate
-              limit (15 requests/minute) and a shared 30-second total retry wait
-              budget on Groq rate limits.
+              limit (15 requests/minute) plus a global backstop cap (60
+              requests/minute), and a shared 30-second total retry wait budget on
+              Groq rate limits. Forwarded IP headers are trusted only from
+              configured trusted proxies.
             </p>
           </div>
         </Card>

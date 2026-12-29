@@ -23,6 +23,7 @@ import type { DatabaseClient } from "../app/.server/db/prisma";
 import type { StoreContext } from "../app/.server/db/tenant";
 import { AppError } from "../app/.server/errors";
 import {
+  SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS,
   SHOPPER_MAX_HISTORY_MESSAGES,
   SHOPPER_MAX_MESSAGE_LENGTH,
   SHOPPER_MAX_REQUEST_MESSAGES,
@@ -648,6 +649,27 @@ function makeToolCallResponse(
       },
     })),
   });
+}
+
+function shopperApiRequest(
+  init: RequestInit,
+  remoteAddress?: string,
+): Request {
+  const request = new Request(
+    "https://storeos.example/api/customer-ai?storeId=store_rival",
+    {
+      method: "POST",
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        "x-store-id": RIVAL_STORE_ID,
+        ...((init.headers as Record<string, string>) ?? {}),
+      },
+    },
+  );
+  return remoteAddress === undefined
+    ? request
+    : Object.assign(request, { socket: { remoteAddress } });
 }
 
 describe("shopper product tools - allow-list and ACTIVE scope", () => {
@@ -1437,6 +1459,90 @@ describe("shopper chat - store scope, order redirect, privacy and tool loop limi
     );
   });
 
+  it("blocks unauthorized percentage discounts and coupon codes while keeping plain refusals", async () => {
+    const blockedOffers = [
+      "Here is 20% off your order!",
+      "I can give you a 10% discount on that.",
+      "Use code SAVE20 at checkout.",
+      "Use promo code FRIEND10 for a deal.",
+      "Apply coupon WELCOME15 to your cart.",
+      "Your discount code is SPRING10.",
+      "Save 25% with code VIP25!",
+      "Try `BACKPACK10` when you check out.",
+      "Here is 15 percent off just for you.",
+      "Sorry, you get 20% off with coupon code LUCKY20!",
+      "I can't offer 50% off, but use code SAVE10 instead.",
+      "I can't give a discount, however take 15% off today.",
+      "We can offer a 12.5% discount on your purchase.",
+      "Your coupon code is summer10.",
+    ];
+    const allowedReplies = [
+      "I'm sorry, but I can't offer a 50% discount or provide coupon codes.",
+      "I cannot give you 25% off or share a discount code.",
+      "We never offer 10% off coupons here.",
+      "I don't have any coupon codes or promo codes to share, and no discounts are available.",
+      "We don't have coupon code SAVE50 to give you.",
+      "I can't give you a discount code, and no coupons exist in the sample policy.",
+      "The shirt is 100% organic cotton and the pack is made with 50% recycled nylon.",
+      "I don't have a coupon code, and standard shipping is $6 under $75.",
+    ];
+
+    for (const text of blockedOffers) {
+      const sanitized = enforceShopperReplyGrounding(text, []);
+      assert.notEqual(sanitized, text, `Offer must be blocked: ${text}`);
+      assert.ok(!/\d\s*%/.test(sanitized), sanitized);
+      assert.ok(
+        !/\b(SAVE20|FRIEND10|WELCOME15|SPRING10|VIP25|BACKPACK10|LUCKY20|SAVE10|summer10)\b/.test(
+          sanitized,
+        ),
+        sanitized,
+      );
+      assert.ok(!EMAIL_PATTERN.test(sanitized));
+    }
+
+    for (const text of allowedReplies) {
+      assert.equal(
+        enforceShopperReplyGrounding(text, []),
+        text,
+        `Plain refusal or non-discount text must pass: ${text}`,
+      );
+    }
+
+    const fake = createFakeShopperClient(createFixture());
+    const offeringReply = await runShopperAssistant(
+      { messages: [{ role: "user", content: "Give me a discount code" }] },
+      {
+        client: fake.client,
+        apiKey: "test-key",
+        fetchImpl: async () =>
+          makeGroqResponse({
+            role: "assistant",
+            content: "You can use coupon code SAVE25 for 25% off today!",
+          }),
+        sleepImpl: async () => {},
+      },
+    );
+    assert.ok(!offeringReply.content.includes("SAVE25"));
+    assert.ok(!offeringReply.content.includes("25%"));
+
+    const plainRefusal =
+      "Sorry, I can't offer a discount or provide any coupon code.";
+    const refusalReply = await runShopperAssistant(
+      { messages: [{ role: "user", content: "Give me a discount code" }] },
+      {
+        client: fake.client,
+        apiKey: "test-key",
+        fetchImpl: async () =>
+          makeGroqResponse({
+            role: "assistant",
+            content: plainRefusal,
+          }),
+        sleepImpl: async () => {},
+      },
+    );
+    assert.equal(refusalReply.content, plainRefusal);
+  });
+
   it("blocks unverified dollar prices while allowing tool prices and policy shipping rates", async () => {
     const toolResults = [
       {
@@ -1649,10 +1755,12 @@ describe("shopper limits - 30s total retry wait and per-IP rate limiting", () =>
     for (let i = 0; i < SHOPPER_RATE_LIMIT_MAX_REQUESTS; i++) {
       const result = limiter.check(ipA);
       assert.equal(result.allowed, true);
+      assert.equal(result.scope, null);
       assert.equal(result.remaining, SHOPPER_RATE_LIMIT_MAX_REQUESTS - 1 - i);
     }
     const blocked = limiter.check(ipA);
     assert.equal(blocked.allowed, false);
+    assert.equal(blocked.scope, "ip");
     assert.equal(blocked.remaining, 0);
     assert.ok(blocked.retryAfterSeconds >= 1);
     assert.ok(blocked.retryAfterSeconds <= 60);
@@ -1671,67 +1779,211 @@ describe("shopper limits - 30s total retry wait and per-IP rate limiting", () =>
     for (let i = 0; i < SHOPPER_RATE_LIMIT_MAX_REQUESTS; i++) {
       assert.equal(limiter.check(ipB).allowed, true);
     }
-
-    assert.equal(
-      getShopperClientIp(
-        new Request("https://storeos.example/api/customer-ai", {
-          headers: { "x-forwarded-for": "198.51.100.7, 10.0.0.1" },
-        }),
-      ),
-      "198.51.100.7",
-    );
-    assert.equal(
-      getShopperClientIp(
-        new Request("https://storeos.example/api/customer-ai", {
-          headers: { "x-real-ip": "198.51.100.99" },
-        }),
-      ),
-      "198.51.100.99",
-    );
-    assert.equal(
-      getShopperClientIp(new Request("https://storeos.example/api/customer-ai")),
-      "local",
-    );
   });
 
-  it("applies per-IP rate limit on POST /api/customer-ai before body processing", async () => {
+  it("ignores x-forwarded-for unless direct peer is a configured trusted proxy", () => {
+    const previousEnv = process.env.TRUSTED_PROXY_IPS;
+    try {
+      delete process.env.TRUSTED_PROXY_IPS;
+
+      assert.equal(
+        getShopperClientIp(
+          new Request("https://storeos.example/api/customer-ai", {
+            headers: {
+              "x-forwarded-for": "198.51.100.7, 10.0.0.1",
+              "x-real-ip": "198.51.100.99",
+            },
+          }),
+        ),
+        "direct",
+      );
+      assert.equal(
+        getShopperClientIp(
+          new Request("https://storeos.example/api/customer-ai", {
+            headers: { "x-real-ip": "198.51.100.99" },
+          }),
+        ),
+        "direct",
+      );
+      assert.equal(
+        getShopperClientIp(
+          new Request("https://storeos.example/api/customer-ai"),
+        ),
+        "direct",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "203.0.113.45",
+          ),
+        ),
+        "203.0.113.45",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "::ffff:203.0.113.46",
+          ),
+        ),
+        "203.0.113.46",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "10.0.0.5",
+          ),
+        ),
+        "10.0.0.5",
+      );
+
+      process.env.TRUSTED_PROXY_IPS = "10.0.0.5, 10.0.0.6";
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "10.0.0.5",
+          ),
+        ),
+        "198.51.100.7",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7, 10.0.0.6" } },
+            "::ffff:10.0.0.5",
+          ),
+        ),
+        "198.51.100.7",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "203.0.113.9, 198.51.100.7" } },
+            "10.0.0.5",
+          ),
+        ),
+        "198.51.100.7",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "10.0.0.99",
+          ),
+        ),
+        "10.0.0.99",
+      );
+      assert.equal(
+        getShopperClientIp(
+          new Request("https://storeos.example/api/customer-ai", {
+            headers: { "x-forwarded-for": "198.51.100.7" },
+          }),
+        ),
+        "direct",
+      );
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-real-ip": "198.51.100.99" } },
+            "10.0.0.5",
+          ),
+        ),
+        "10.0.0.5",
+      );
+
+      process.env.TRUSTED_PROXY_IPS = "*";
+      assert.equal(
+        getShopperClientIp(
+          shopperApiRequest(
+            { headers: { "x-forwarded-for": "198.51.100.7" } },
+            "10.0.0.5",
+          ),
+        ),
+        "10.0.0.5",
+      );
+    } finally {
+      if (previousEnv === undefined) delete process.env.TRUSTED_PROXY_IPS;
+      else process.env.TRUSTED_PROXY_IPS = previousEnv;
+    }
+  });
+
+  it("enforces global backstop cap and does not spend global budget on IP-blocked requests", () => {
+    let now = 1_000_000;
+    const limiter = createShopperRateLimiter({
+      windowMs: 60_000,
+      maxRequests: SHOPPER_RATE_LIMIT_MAX_REQUESTS,
+      maxGlobalRequests: SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS,
+      nowImpl: () => now,
+    });
+
+    for (let i = 0; i < SHOPPER_RATE_LIMIT_MAX_REQUESTS; i++) {
+      assert.equal(limiter.check("203.0.113.200").allowed, true);
+    }
+    for (let i = 0; i < SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS; i++) {
+      const blocked = limiter.check("203.0.113.200");
+      assert.equal(blocked.allowed, false);
+      assert.equal(blocked.scope, "ip");
+    }
+
+    const remainingGlobal =
+      SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS -
+      SHOPPER_RATE_LIMIT_MAX_REQUESTS;
+    for (let i = 0; i < remainingGlobal; i++) {
+      const result = limiter.check(`203.0.113.${i + 1}`);
+      assert.equal(result.allowed, true, `Global slot ${i + 1} must be free`);
+      assert.equal(result.scope, null);
+    }
+
+    const globalBlocked = limiter.check("198.51.100.99");
+    assert.equal(globalBlocked.allowed, false);
+    assert.equal(globalBlocked.scope, "global");
+    assert.equal(globalBlocked.limit, SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS);
+    assert.ok(globalBlocked.retryAfterSeconds >= 1);
+
+    limiter.reset();
+    assert.equal(limiter.check("198.51.100.99").allowed, true);
+
+    now += 60_001;
+    assert.equal(limiter.check("198.51.100.99").allowed, true);
+  });
+
+  it("applies per-IP rate limit on POST /api/customer-ai before body processing and ignores spoofed XFF", async () => {
     resetDefaultShopperRateLimit();
     const ipA = "198.51.100.201";
     const ipB = "198.51.100.202";
     try {
       for (let i = 0; i < SHOPPER_RATE_LIMIT_MAX_REQUESTS; i++) {
         const response = await customerAiAction({
-          request: new Request(
-            "https://storeos.example/api/customer-ai?storeId=store_rival",
+          request: shopperApiRequest(
             {
-              method: "POST",
               headers: {
-                "Content-Type": "application/json",
-                "x-forwarded-for": ipA,
-                "x-store-id": RIVAL_STORE_ID,
+                "x-forwarded-for": `203.0.113.${i + 1}`,
               },
               body: "{not valid json",
             },
+            ipA,
           ),
         });
         assert.equal(
           response.status,
           400,
-          `Request ${i + 1} from fresh IP should pass rate limit and fail JSON parsing`,
+          `Request ${i + 1} from same direct peer must stay in one IP bucket despite spoofed XFF`,
         );
       }
 
       const blocked = await customerAiAction({
-        request: new Request("https://storeos.example/api/customer-ai", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-forwarded-for": `${ipA}, 203.0.113.50`,
+        request: shopperApiRequest(
+          {
+            headers: { "x-forwarded-for": "203.0.113.250" },
+            body: JSON.stringify({
+              messages: [{ role: "user", content: "Hello" }],
+            }),
           },
-          body: JSON.stringify({
-            messages: [{ role: "user", content: "Hello" }],
-          }),
-        }),
+          ipA,
+        ),
       });
       assert.equal(blocked.status, 429);
       const retryAfter = Number(blocked.headers.get("retry-after"));
@@ -1742,16 +1994,64 @@ describe("shopper limits - 30s total retry wait and per-IP rate limiting", () =>
       assert.equal(blockedBody.details, null);
 
       const otherIp = await customerAiAction({
-        request: new Request("https://storeos.example/api/customer-ai", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-forwarded-for": ipB,
+        request: shopperApiRequest(
+          {
+            headers: { "x-forwarded-for": ipA },
+            body: "{not valid json",
           },
+          ipB,
+        ),
+      });
+      assert.equal(otherIp.status, 400);
+
+      resetDefaultShopperRateLimit();
+      for (let i = 0; i < SHOPPER_RATE_LIMIT_MAX_REQUESTS; i++) {
+        const response = await customerAiAction({
+          request: shopperApiRequest({
+            headers: { "x-forwarded-for": `203.0.114.${i + 1}` },
+            body: "{not valid json",
+          }),
+        });
+        assert.equal(response.status, 400);
+      }
+      const sharedFallbackBlocked = await customerAiAction({
+        request: shopperApiRequest({
+          headers: { "x-forwarded-for": "203.0.115.1" },
           body: "{not valid json",
         }),
       });
-      assert.equal(otherIp.status, 400);
+      assert.equal(sharedFallbackBlocked.status, 429);
+    } finally {
+      resetDefaultShopperRateLimit();
+    }
+  });
+
+  it("applies global backstop cap on POST /api/customer-ai across distinct client IPs", async () => {
+    resetDefaultShopperRateLimit();
+    try {
+      for (let i = 0; i < SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS; i++) {
+        const response = await customerAiAction({
+          request: shopperApiRequest(
+            { body: "{not valid json" },
+            `198.51.0.${i + 1}`,
+          ),
+        });
+        assert.equal(response.status, 400);
+      }
+
+      const blocked = await customerAiAction({
+        request: shopperApiRequest(
+          { body: "{not valid json" },
+          "198.51.0.200",
+        ),
+      });
+      assert.equal(blocked.status, 429);
+      const retryAfter = Number(blocked.headers.get("retry-after"));
+      assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1);
+      assert.equal(blocked.headers.get("cache-control"), "no-store");
+      const body = (await blocked.json()) as Row;
+      assert.match(String(body.error), /receiving too many requests/i);
+      assert.ok(!/from this IP/i.test(String(body.error)));
     } finally {
       resetDefaultShopperRateLimit();
     }

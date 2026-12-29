@@ -15,10 +15,13 @@ export async function action({
     getShopperClientIp(request),
   );
   if (!rate.allowed) {
+    const message =
+      rate.scope === "global"
+        ? "The shopper assistant is receiving too many requests right now. Please wait a minute and try again."
+        : "Too many messages from this IP. Please wait a minute and try again.";
     return Response.json(
       {
-        error:
-          "Too many messages from this IP. Please wait a minute and try again.",
+        error: message,
         details: null,
       },
       {

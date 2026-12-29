@@ -8,6 +8,7 @@ export const SHOPPER_MAX_TOOL_CALLS_PER_ROUND = 4;
 export const SHOPPER_MAX_TOTAL_RETRY_WAIT_MS = 30_000;
 export const SHOPPER_RATE_LIMIT_WINDOW_MS = 60_000;
 export const SHOPPER_RATE_LIMIT_MAX_REQUESTS = 15;
+export const SHOPPER_GLOBAL_RATE_LIMIT_MAX_REQUESTS = 60;
 
 export interface ShopperToolResult {
   toolName: string;
