@@ -20,11 +20,11 @@ const GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completio
 const MAX_REQUEST_MESSAGES = 100;
 const MAX_TOOL_CALLS_PER_ROUND = 8;
 const GROQ_TIMEOUT_MS = 30_000;
-const MAX_COMPLETION_TOKENS = 1200;
-const MAX_RATE_LIMIT_RETRIES = 2;
+const MAX_COMPLETION_TOKENS = 800;
+const MAX_RATE_LIMIT_RETRIES = 4;
 const DEFAULT_RATE_LIMIT_RETRY_MS = 2_000;
 const MIN_RATE_LIMIT_RETRY_MS = 500;
-const MAX_RATE_LIMIT_RETRY_MS = 30_000;
+const MAX_RATE_LIMIT_RETRY_MS = 65_000;
 const RATE_LIMIT_RETRY_BUFFER_MS = 250;
 
 const chatTurnSchema = z.object({
@@ -86,12 +86,13 @@ function buildSystemPrompt(store: StoreContext, now: Date): string {
     "Read-only rule: you cannot create, edit, cancel, refund or restock orders, products, purchase orders or inventory. Never claim that any change was made.",
     "No-forecasting rule: do not make predictions or forecasts about future demand, revenue, sales or stockout dates. You may report current service-calculated fields returned by tools (such as daysOfCover or replenishmentRecommendation), labelled as current calculations rather than predictions.",
     "Date-range rule: when the user asks about a relative period such as 'last 30 days', pass lastDays to get_revenue_total and get_order_counts (and pass previousPeriod: true together with lastDays for the immediately preceding period). Never compute, guess or hand-convert from/to dates yourself — the server computes them.",
-    "From/to quoting rule: whenever a reply states revenue or order counts, it must quote the exact from and to values returned by that tool result verbatim (for example: from \"2026-11-30T00:00:00.000Z\" to \"2026-12-30T00:00:00.000Z\", noting from is inclusive and to is exclusive). Never substitute dates you calculated yourself. If from or to is null, state that all stored orders are covered. For get_revenue_over_time figures, quote its from/to (and previousFrom/previousTo when quoting previous-period figures).",
-    "Order-count period rule: order counts must always state the period they cover using the tool's period, from and to fields. Never state an order count without stating its period and quoting from/to.",
-    "Top-SKU rule: for best-selling or top-selling SKUs use top_selling_skus. Its skus array is already sorted by the server — preserve that order rather than re-ranking, and quote its from and to and period when reporting its units and revenue.",
-    "Low-stock rule: decide whether a SKU is below its reorder point ONLY from the boolean belowReorderPoint field returned by tools (true = below reorder point, false = not below). Never compare availableQuantity with reorderPoint (or any other numbers) yourself, and never infer belowReorderPoint from stockStatus or daysOfCover. belowReorderPoint reflects current stock now, so do not label it with a sales date range.",
+    "Readable dates rule: in user-facing replies, NEVER print raw ISO timestamps or raw from/to values (such as 2026-11-30T00:00:00.000Z). Whenever a reply states revenue or order counts, quote the tool's dateRange field verbatim (for example \"Nov 29, 2026 to Dec 28, 2026 (inclusive)\"). dateRange already formats readable calendar dates with an inclusive end date (the last day actually covered), so never compute, convert or shift end dates yourself. If the tool's dateRange says all stored dates, state that all stored orders/dates are covered. For get_revenue_over_time figures, use its dateRange (and previousDateRange when quoting previous-period figures).",
+    "Order-count period rule: order counts must always state the period they cover using the tool's period and dateRange fields (for example: order counts for last 30 days, Nov 29, 2026 to Dec 28, 2026 (inclusive)). Never state an order count without stating its period and readable inclusive date range.",
+    "Top-SKU rule: for best-selling or top-selling SKUs use top_selling_skus. Its skus array is already sorted by the server — preserve that order rather than re-ranking, and quote its dateRange and period when reporting its units and revenue.",
+    "Low-stock rule: decide whether a SKU is below its reorder point ONLY from the boolean belowReorderPoint field returned by tools (true = below reorder point, false = not below). Never compare availableQuantity with reorderPoint (or any other numbers) yourself, and never infer belowReorderPoint from stockStatus or daysOfCover. belowReorderPoint reflects current stock now, so do not label it with a sales date range. When asked which SKUs are below (or not below) their reorder point, call get_low_stock_alerts with belowReorderPoint: true (or false) so the server checks ALL SKUs in the store across every stock status, not just Critical/Low stock alerts.",
+    "Completeness rule: list tool results can be capped by limit. Always check total, returned and truncated on results like get_low_stock_alerts and top_selling_skus. If truncated is true (or total is greater than the number of rows/items you list), never present the shown items as the complete list — explicitly state the total matching count from total and clearly say you are showing only returned of them (a partial list). When total and returned are equal (truncated is false), you may state that all total matching items are listed.",
     "Tool batching rule: when a question needs several independent tool lookups, request them together in a single turn rather than one tool per turn. Only make a follow-up tool call when it depends on an earlier result.",
-    "Answer concisely and clearly for a busy store owner. State the time window (quoting from/to as required above) and currency for money figures, and base every figure on the tool results.",
+    "Answer concisely and clearly for a busy store owner. State the time window (using period and dateRange as required above, never raw ISO timestamps) and currency for money figures, and base every figure on the tool results.",
   ].join("\n");
 }
 
@@ -109,6 +110,48 @@ function parseToolArguments(
     return { ok: false };
   } catch {
     return { ok: false };
+  }
+}
+
+const MAX_TOOL_USE_FAILURE_RECOVERIES = 2;
+const KNOWN_TOOL_NAMES = new Set(
+  ASSISTANT_TOOL_DEFINITIONS.map((definition) => definition.function.name),
+);
+
+class ToolUseFailureError extends Error {
+  constructor(public readonly toolName: string | null) {
+    super("Model tool call arguments were rejected by upstream schema validation.");
+    this.name = "ToolUseFailureError";
+  }
+}
+
+function extractToolUseFailure(bodyText: string): { matched: boolean; toolName: string | null } {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { code?: unknown; failed_generation?: unknown };
+    };
+    if (parsed?.error?.code !== "tool_use_failed") {
+      return { matched: false, toolName: null };
+    }
+    const generation =
+      typeof parsed.error.failed_generation === "string"
+        ? parsed.error.failed_generation
+        : "";
+    let rawName: unknown = null;
+    try {
+      const generationObj = JSON.parse(generation) as { name?: unknown };
+      rawName = generationObj?.name;
+    } catch {
+      const match = generation.match(/"name"\s*:\s*"([^"]+)"/);
+      rawName = match ? match[1] : null;
+    }
+    const toolName =
+      typeof rawName === "string" && KNOWN_TOOL_NAMES.has(rawName)
+        ? rawName
+        : null;
+    return { matched: true, toolName };
+  } catch {
+    return { matched: false, toolName: null };
   }
 }
 
@@ -152,6 +195,7 @@ async function callGroq(options: {
           tool_choice: options.forceNoTools ? "none" : "auto",
           temperature: 0.2,
           max_tokens: MAX_COMPLETION_TOKENS,
+          reasoning_effort: "low",
         }),
         signal: AbortSignal.timeout(GROQ_TIMEOUT_MS),
       });
@@ -186,6 +230,13 @@ async function callGroq(options: {
       503,
       "Merchant AI could not authenticate with Groq. Check that the server GROQ_API_KEY is valid.",
     );
+  }
+  if (response.status === 400) {
+    const bodyText = await response.text().catch(() => "");
+    const toolFailure = extractToolUseFailure(bodyText);
+    if (toolFailure.matched) {
+      throw new ToolUseFailureError(toolFailure.toolName);
+    }
   }
   if (!response.ok) {
     throw new AppError(
@@ -270,15 +321,37 @@ export async function runMerchantAssistant(
 
   const allToolResults: ChatToolResult[] = [];
   let finalContent = "";
+  let round = 0;
+  let toolUseRecoveries = 0;
 
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const completion = await callGroq({
-      fetchImpl,
-      apiKey,
-      model,
-      messages: apiMessages,
-      sleepImpl: deps.sleepImpl,
-    });
+  while (round < MAX_TOOL_ROUNDS) {
+    let completion: GroqCompletionResponse;
+    try {
+      completion = await callGroq({
+        fetchImpl,
+        apiKey,
+        model,
+        messages: apiMessages,
+        sleepImpl: deps.sleepImpl,
+      });
+    } catch (error) {
+      if (error instanceof ToolUseFailureError) {
+        if (toolUseRecoveries >= MAX_TOOL_USE_FAILURE_RECOVERIES) {
+          throw new AppError(
+            502,
+            "The model provider returned an error (status 400). Please try again shortly.",
+          );
+        }
+        toolUseRecoveries += 1;
+        apiMessages.push({
+          role: "system",
+          content: `Tool parameter validation failed upstream before any tool ran${error.toolName ? ` for ${error.toolName}` : ""}. Do not repeat the rejected parameter values. Re-issue valid tool calls that strictly match the tools' JSON schemas (for get_low_stock_alerts, limit is an integer 1–50, so never pass limit above 50; belowReorderPoint is a boolean; lastDays is an integer 1–365).`,
+        });
+        continue;
+      }
+      throw error;
+    }
+
     const message = completion.choices?.[0]?.message;
     if (!message) {
       throw new AppError(
@@ -287,6 +360,7 @@ export async function runMerchantAssistant(
       );
     }
 
+    round += 1;
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
     apiMessages.push({
       role: "assistant",
@@ -302,7 +376,9 @@ export async function runMerchantAssistant(
     for (let index = 0; index < toolCalls.length; index++) {
       const call = toolCalls[index];
       const toolCallId =
-        typeof call?.id === "string" && call.id ? call.id : `tool-${round}-${index}`;
+        typeof call?.id === "string" && call.id
+          ? call.id
+          : `tool-${round}-${index}`;
       const toolName =
         typeof call?.function?.name === "string" ? call.function.name : "unknown";
 

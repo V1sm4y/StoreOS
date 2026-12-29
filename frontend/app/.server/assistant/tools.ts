@@ -9,6 +9,7 @@ import {
 } from "../services/analytics";
 import {
   getInventoryBySku,
+  getInventoryRows,
   getLowStockAlerts,
   getSkuDemandMap,
 } from "../services/inventory";
@@ -99,6 +100,7 @@ const lowStockArgsSchema = z
   .object({
     category: z.string().trim().min(1).max(80).optional(),
     locationId: z.string().trim().min(1).max(120).optional(),
+    belowReorderPoint: z.boolean().optional(),
     limit: z.number().int().min(1).max(50).default(20),
   })
   .strict();
@@ -242,6 +244,77 @@ function resolveWindow(
   return { fromDate, toDate, period, lastDays: null, previousPeriod: false };
 }
 
+const MONTH_ABBR = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+function formatReadableDateUtc(date: Date): string {
+  return `${MONTH_ABBR[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
+}
+
+function formatDateRangeFields(fromDate?: Date, toDate?: Date) {
+  const fromCalendarDate = fromDate
+    ? fromDate.toISOString().slice(0, 10)
+    : null;
+  const inclusiveEndDate = toDate
+    ? new Date(toDate.getTime() - 1)
+    : undefined;
+  const endCalendarDate = inclusiveEndDate
+    ? inclusiveEndDate.toISOString().slice(0, 10)
+    : null;
+
+  let dateRange: string;
+  if (fromDate && inclusiveEndDate) {
+    dateRange = `${formatReadableDateUtc(fromDate)} to ${formatReadableDateUtc(inclusiveEndDate)} (inclusive)`;
+  } else if (fromDate) {
+    dateRange = `from ${formatReadableDateUtc(fromDate)} onward (inclusive)`;
+  } else if (inclusiveEndDate) {
+    dateRange = `up to and including ${formatReadableDateUtc(inclusiveEndDate)}`;
+  } else {
+    dateRange = "all stored dates";
+  }
+
+  return { fromDate: fromCalendarDate, endDate: endCalendarDate, dateRange };
+}
+
+function toLowStockToolRow(row: {
+  sku: string;
+  name: string;
+  category: string;
+  stockStatus: string;
+  availableQuantity: number;
+  reorderPoint: number;
+  unitsSold30d: number;
+  daysOfCover: number;
+  supplierLeadTimeDays: number;
+  replenishmentRecommendation: number;
+}) {
+  return {
+    sku: row.sku,
+    name: row.name,
+    category: row.category,
+    stockStatus: row.stockStatus,
+    availableQuantity: row.availableQuantity,
+    reorderPoint: row.reorderPoint,
+    belowReorderPoint: row.availableQuantity < row.reorderPoint,
+    unitsSold30d: row.unitsSold30d,
+    daysOfCover: row.daysOfCover,
+    supplierLeadTimeDays: row.supplierLeadTimeDays,
+    replenishmentRecommendation: row.replenishmentRecommendation,
+  };
+}
+
 interface ToolSpec {
   schema: z.ZodType;
   description: string;
@@ -252,19 +325,53 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_low_stock_alerts: {
     schema: lowStockArgsSchema,
     description:
-      "Get current Critical and Low stock SKUs with a server-computed belowReorderPoint boolean (true when availableQuantity is below reorderPoint, false otherwise), available units, 30-day units sold, average daily demand, days of cover, reorder point, supplier lead time and the service replenishment recommendation. Use belowReorderPoint to decide if a SKU is below its reorder point; never compare numbers yourself.",
+      "Get SKUs with server-computed belowReorderPoint (true when availableQuantity is below reorderPoint, false otherwise), stockStatus, available units, 30-day units sold, days of cover, reorder point, supplier lead time and replenishmentRecommendation. By default returns only Critical and Low stock status alerts; when belowReorderPoint (true or false) is passed, it filters ALL active SKUs in the store across every stockStatus (including Healthy and Overstock) by belowReorderPoint. Optional limit is an integer 1-50 (default 20) — never exceed 50; use the returned total field to know how many matched instead of raising limit. Always returns total (full matching count before limit), returned (rows returned after limit), and truncated (true when rows is an incomplete subset). Never present a truncated list as complete. Use belowReorderPoint to decide if a SKU is below its reorder point; never compare numbers yourself.",
     run: async (client, store, args) => {
+      const parsed = lowStockArgsSchema.parse(args);
+      const query = lowStockQuerySchema.parse(parsed);
+
+      if (parsed.belowReorderPoint !== undefined) {
+        const inventoryRows = await getInventoryRows(
+          client,
+          store.storeId,
+          { locationId: query.locationId },
+        );
+        const matching = inventoryRows
+          .map(toLowStockToolRow)
+          .filter(
+            (row) =>
+              row.belowReorderPoint === parsed.belowReorderPoint &&
+              (!query.category || row.category === query.category),
+          )
+          .sort(
+            (a, b) =>
+              a.daysOfCover - b.daysOfCover || a.sku.localeCompare(b.sku),
+          );
+        const rows = matching.slice(0, query.limit);
+        return {
+          rows,
+          total: matching.length,
+          returned: rows.length,
+          truncated: rows.length < matching.length,
+          filter: {
+            belowReorderPoint: parsed.belowReorderPoint,
+            category: query.category ?? null,
+          },
+        };
+      }
+
       const data = await getLowStockAlerts(
         client,
         store.storeId,
-        lowStockQuerySchema.parse(args),
+        query,
       );
+      const rows = data.rows.map(toLowStockToolRow);
       return {
-        ...data,
-        rows: data.rows.map((row) => ({
-          ...row,
-          belowReorderPoint: row.availableQuantity < row.reorderPoint,
-        })),
+        rows,
+        total: data.total,
+        returned: rows.length,
+        truncated: rows.length < data.total,
+        filter: { belowReorderPoint: null, category: query.category ?? null },
       };
     },
   },
@@ -305,7 +412,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_order_counts: {
     schema: dateWindowArgsSchema,
     description:
-      "Count orders by payment status (paid, pending, refunded, total) and fulfillment status over a server-computed period. Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays. Output includes period, from and to, which you must state/quote whenever reporting these counts.",
+      "Count orders by payment status (paid, pending, refunded, total) and fulfillment status over a server-computed period. Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays. Output includes period and dateRange (readable dates with an inclusive end date), which you must state when reporting these counts; never show raw from/to ISO timestamps to the user.",
     run: async (client, store, args) => {
       const parsed = dateWindowArgsSchema.parse(args);
       const window = resolveWindow(parsed);
@@ -320,6 +427,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
         period: window.period,
         from: window.fromDate?.toISOString() ?? null,
         to: window.toDate?.toISOString() ?? null,
+        ...formatDateRangeFields(window.fromDate, window.toDate),
         lastDays: window.lastDays,
         previousPeriod: window.previousPeriod,
         timezone: "UTC",
@@ -329,7 +437,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_revenue_total: {
     schema: dateWindowArgsSchema,
     description:
-      "Sum revenue of PAID orders over a server-computed period (in currency). This is the preferred tool for total revenue figures (use get_revenue_over_time only when a time series/trend is explicitly requested). Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays; omit all window arguments for all stored orders. Output includes period, from and to, which you must quote verbatim when reporting this revenue.",
+      "Sum revenue of PAID orders over a server-computed period (in currency). This is the preferred tool for total revenue figures (use get_revenue_over_time only when a time series/trend is explicitly requested). Use lastDays (1-365) for 'last N days' and previousPeriod: true together with lastDays for the immediately preceding N days; never compute dates yourself. Optional ISO from (inclusive) and to (exclusive) cannot be combined with lastDays; omit all window arguments for all stored orders. Output includes period and dateRange (readable dates with an inclusive end date), which you must quote verbatim when reporting this revenue; never show raw from/to ISO timestamps to the user.",
     run: async (client, store, args) => {
       const parsed = dateWindowArgsSchema.parse(args);
       const window = resolveWindow(parsed);
@@ -346,6 +454,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
         period: window.period,
         from: window.fromDate?.toISOString() ?? null,
         to: window.toDate?.toISOString() ?? null,
+        ...formatDateRangeFields(window.fromDate, window.toDate),
         lastDays: window.lastDays,
         previousPeriod: window.previousPeriod,
         timezone: "UTC",
@@ -355,7 +464,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   get_revenue_over_time: {
     schema: revenueOverTimeArgsSchema,
     description:
-      "Get the bucketed paid revenue time series (daily/weekly/monthly trend points) and current-vs-previous totals for 30d, 90d or 12m. Use ONLY when the user explicitly asks for a trend, chart, or time-series breakdown; otherwise use get_revenue_total or get_order_counts. Includes exact server-computed from/to (and previousFrom/previousTo) dates, which must be quoted verbatim when reporting its figures.",
+      "Get the bucketed paid revenue time series (daily/weekly/monthly trend points) and current-vs-previous totals for 30d, 90d or 12m. Use ONLY when the user explicitly asks for a trend, chart, or time-series breakdown; otherwise use get_revenue_total or get_order_counts. Use dateRange (and previousDateRange when reporting previous-period figures) verbatim in replies — readable dates with an inclusive end date; never show raw ISO timestamps to the user.",
     run: async (client, store, args) => {
       const parsed = revenueOverTimeArgsSchema.parse(args);
       const data = await getRevenueOverTime(
@@ -364,14 +473,23 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
         parsed.range,
         new Date(),
       );
+      const previousDates = formatDateRangeFields(
+        data.bounds.previousStart,
+        data.bounds.previousEnd,
+      );
       return {
         ...data,
         currency: store.currency,
         period: `last ${data.bounds.days} days`,
         from: data.bounds.currentStart.toISOString(),
         to: data.bounds.currentEnd.toISOString(),
+        ...formatDateRangeFields(
+          data.bounds.currentStart,
+          data.bounds.currentEnd,
+        ),
         previousFrom: data.bounds.previousStart.toISOString(),
         previousTo: data.bounds.previousEnd.toISOString(),
+        previousDateRange: previousDates.dateRange,
       };
     },
   },
@@ -385,7 +503,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   top_selling_skus: {
     schema: topSellingSkusArgsSchema,
     description:
-      "Get top-selling SKUs for the last N days (lastDays, default 30, 1-365) with paid units sold (unitsSold) and paid revenue per SKU, aggregated and sorted by the server (unitsSold descending, then revenue descending, then SKU ascending) and capped to limit (default 10, max 50). Returns skus, currency and the server-computed from/to and period covering the figures. Keep the returned order; do not re-rank.",
+      "Get top-selling SKUs for the last N days (lastDays, default 30, 1-365) with paid units sold (unitsSold) and paid revenue per SKU, aggregated and sorted by the server (unitsSold descending, then revenue descending, then SKU ascending) and capped to limit (default 10, max 50). Returns skus, currency, dateRange (readable dates with an inclusive end date, to quote verbatim), total, returned and truncated (never present a truncated list as all top sellers). Keep the returned order; do not re-rank.",
     run: async (client, store, args) => {
       const parsed = topSellingSkusArgsSchema.parse(args);
       const { fromDate, toDate } = computeRelativeWindow(parsed.lastDays, false);
@@ -395,27 +513,29 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
         fromDate,
         toDate,
       );
-      const skus = [...demandMap.values()]
-        .sort(
-          (a, b) =>
-            b.unitsSold - a.unitsSold ||
-            b.revenue - a.revenue ||
-            a.sku.localeCompare(b.sku),
-        )
-        .slice(0, parsed.limit)
-        .map((entry) => ({
-          sku: entry.sku,
-          productTitle: entry.productTitle,
-          variantTitle: entry.variantTitle,
-          unitsSold: entry.unitsSold,
-          revenue: entry.revenue,
-        }));
+      const ranked = [...demandMap.values()].sort(
+        (a, b) =>
+          b.unitsSold - a.unitsSold ||
+          b.revenue - a.revenue ||
+          a.sku.localeCompare(b.sku),
+      );
+      const skus = ranked.slice(0, parsed.limit).map((entry) => ({
+        sku: entry.sku,
+        productTitle: entry.productTitle,
+        variantTitle: entry.variantTitle,
+        unitsSold: entry.unitsSold,
+        revenue: entry.revenue,
+      }));
 
       return {
         from: fromDate.toISOString(),
         to: toDate.toISOString(),
+        ...formatDateRangeFields(fromDate, toDate),
         period: `last ${parsed.lastDays} days`,
         lastDays: parsed.lastDays,
+        total: ranked.length,
+        returned: skus.length,
+        truncated: skus.length < ranked.length,
         financialStatus: "PAID",
         currency: store.currency,
         sortBy: "unitsSold",

@@ -623,6 +623,9 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
       period: "all stored orders",
       from: null,
       to: null,
+      fromDate: null,
+      endDate: null,
+      dateRange: "all stored dates",
       lastDays: null,
       previousPeriod: false,
       timezone: "UTC",
@@ -702,6 +705,7 @@ describe("Merchant AI demo store scoping and tool wrappers", () => {
     const { client, calls } = createStatefulClient(createFixture());
     const toolCalls: Array<[string, Record<string, unknown>]> = [
       ["get_low_stock_alerts", {}],
+      ["get_low_stock_alerts", { belowReorderPoint: true, limit: 10 }],
       ["get_inventory_by_sku", { sku: "DEMO-SKU-1" }],
       ["list_orders", {}],
       ["get_order_detail", { orderId: "NLG-1001" }],
@@ -1179,6 +1183,20 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     const currentFromMs = new Date(currentRevenue.from).getTime();
     const currentToMs = new Date(currentRevenue.to).getTime();
     assert.equal(currentToMs - currentFromMs, 30 * DAY_MS);
+    assert.equal(currentRevenue.fromDate, currentRevenue.from.slice(0, 10));
+    assert.equal(
+      currentRevenue.endDate,
+      new Date(currentToMs - DAY_MS).toISOString().slice(0, 10),
+    );
+    assert.equal(
+      currentRevenue.endDate,
+      new Date(currentToMs - 1).toISOString().slice(0, 10),
+    );
+    assert.match(
+      currentRevenue.dateRange,
+      /^[A-Z][a-z]{2} \d{1,2}, \d{4} to [A-Z][a-z]{2} \d{1,2}, \d{4} \(inclusive\)$/,
+    );
+    assert.ok(!currentRevenue.dateRange.includes("T00:00:00"));
 
     const aggregates = calls.filter((c) => c.model === "order" && c.operation === "aggregate");
     assert.equal(aggregates.length, 1);
@@ -1204,6 +1222,11 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     assert.equal(prevToMs - prevFromMs, 30 * DAY_MS);
     assert.ok(Math.abs(prevToMs - currentFromMs) < DAY_MS, "previous period to should abut current from");
     assert.ok(Math.abs(prevFromMs - (prevToMs - 30 * DAY_MS)) < 1000);
+    assert.equal(
+      previousRevenue.endDate,
+      new Date(currentFromMs - 1).toISOString().slice(0, 10),
+      "previous period inclusive endDate is day before current period start",
+    );
 
     const currentCountsResult = await executeAssistantTool("get_order_counts", { lastDays: 30 }, client);
     assert.equal(currentCountsResult.isError, false);
@@ -1261,12 +1284,21 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     assert.equal(allTimeCounts.from, null);
     assert.equal(allTimeCounts.to, null);
     assert.equal(allTimeCounts.period, "all stored orders");
+    assert.equal(allTimeCounts.fromDate, null);
+    assert.equal(allTimeCounts.endDate, null);
+    assert.equal(allTimeCounts.dateRange, "all stored dates");
+    assert.equal(currentCounts.dateRange, currentRevenue.dateRange);
+    assert.equal(previousCounts.dateRange, previousRevenue.dateRange);
 
     const overTime = (await executeAssistantTool("get_revenue_over_time", { range: "30d" }, client)).output as Row;
     assert.equal(typeof overTime.from, "string");
     assert.equal(typeof overTime.to, "string");
     assert.equal(typeof overTime.previousFrom, "string");
     assert.equal(typeof overTime.previousTo, "string");
+    assert.equal(typeof overTime.dateRange, "string");
+    assert.match(overTime.dateRange, /\(inclusive\)$/);
+    assert.match(overTime.previousDateRange, /\(inclusive\)$/);
+    assert.equal(overTime.endDate, new Date(new Date(overTime.to).getTime() - 1).toISOString().slice(0, 10));
     assert.equal(new Date(overTime.to).getTime() - new Date(overTime.from).getTime(), 30 * DAY_MS);
     assert.equal(overTime.previousTo, overTime.from);
     assertNoEmailsOrRivalData([currentRevenue, previousRevenue, currentCounts, previousCounts, overTime]);
@@ -1282,7 +1314,7 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     assert.ok(schemaByName.has("top_selling_skus"));
   });
 
-  it("passes from/to and belowReorderPoint through chat and instructs verbatim quoting and period rules", async () => {
+  it("passes date ranges and belowReorderPoint through chat and instructs readable inclusive dates and period rules", async () => {
     const { client } = createStatefulClient(createFixture());
     const bodies: Row[] = [];
 
@@ -1309,11 +1341,19 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
       const low = parsedById["t-low"];
       assert.ok(rev.from && rev.to && rev.period === "last 14 days");
       assert.ok(ord.from && ord.to && ord.period === "previous 14 days");
+      assert.match(rev.dateRange, /\(inclusive\)$/);
+      assert.match(ord.dateRange, /\(inclusive\)$/);
+      assert.equal(
+        new Date(ord.to).getTime() - new Date(`${ord.endDate}T00:00:00.000Z`).getTime(),
+        DAY_MS,
+      );
       assert.equal(typeof low.rows[0].belowReorderPoint, "boolean");
+      assert.equal(low.truncated, false);
+      assert.equal(low.total, low.returned);
 
       const modelReply =
-        `Paid revenue for the ${rev.period} (from ${rev.from} to ${rev.to}) was $${rev.revenue} ${rev.currency}. ` +
-        `Order counts for the ${ord.period} (from ${ord.from} to ${ord.to}) were ${ord.total} total, ${ord.paid} paid. ` +
+        `Paid revenue for the ${rev.period} (${rev.dateRange}) was $${rev.revenue} ${rev.currency}. ` +
+        `Order counts for the ${ord.period} (${ord.dateRange}) were ${ord.total} total, ${ord.paid} paid. ` +
         `SKU ${low.rows[0].sku} below reorder point (server flag belowReorderPoint=${low.rows[0].belowReorderPoint}).`;
       return makeGroqResponse({ role: "assistant", content: modelReply });
     };
@@ -1327,19 +1367,24 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     const systemPrompt = bodies[0].messages[0].content as string;
     assert.match(systemPrompt, /lastDays/);
     assert.match(systemPrompt, /previousPeriod/);
-    assert.match(systemPrompt, /quote the exact from and to values returned by that tool result verbatim/i);
+    assert.match(systemPrompt, /NEVER print raw ISO timestamps/i);
+    assert.match(systemPrompt, /quote the tool's dateRange field verbatim/i);
+    assert.match(systemPrompt, /inclusive end date/i);
     assert.match(systemPrompt, /order counts must always state the period they cover/i);
     assert.match(systemPrompt, /ONLY from the boolean belowReorderPoint/);
     assert.match(systemPrompt, /Never compare availableQuantity with reorderPoint/i);
+    assert.match(systemPrompt, /checks ALL SKUs in the store across every stock status/i);
+    assert.match(systemPrompt, /never present the shown items as the complete list/i);
     assert.ok(bodies[0].tools.some((t: Row) => t.function.name === "top_selling_skus"));
     assert.match(systemPrompt, /request them together in a single turn/i);
 
     const sentToolMessages = bodies[1].messages.filter((m: Row) => m.role === "tool");
     for (const msg of sentToolMessages) {
       const parsed = JSON.parse(msg.content);
-      if (parsed.from) assert.ok(reply.content.includes(parsed.from));
-      if (parsed.to) assert.ok(reply.content.includes(parsed.to));
+      if (parsed.dateRange) assert.ok(reply.content.includes(parsed.dateRange));
+      if (parsed.period) assert.ok(reply.content.includes(parsed.period));
     }
+    assert.ok(!/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(reply.content), "reply must not print raw ISO timestamps");
     assert.ok(reply.content.includes("previous 14 days"));
     assert.ok(reply.content.includes("last 14 days"));
     assertNoEmailsOrRivalData(reply);
@@ -1390,6 +1435,191 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     const singleBelow = await executeAssistantTool("get_inventory_by_sku", { sku: "DEMO-SKU-1" }, client);
     assert.equal((singleBelow.output as Row).belowReorderPoint, true);
     assertNoEmailsOrRivalData([alerts, singleAbove, singleBelow]);
+  });
+
+  it("filters belowReorderPoint across ALL store SKUs including Healthy ones and reports total count with truncation flags", async () => {
+    const fixture = createFixture();
+    addExtraStockVariant(fixture, { sku: "HEALTHY-BELOW-RP", available: 50, reorderPoint: 80 });
+    addExtraLineOrder(fixture, {
+      sku: "HEALTHY-BELOW-RP",
+      productTitle: "Healthy SKU below reorder point",
+      daysAgoValue: 5,
+      quantity: 38,
+      totalPrice: 380,
+      financialStatus: "PAID",
+    });
+    addExtraStockVariant(fixture, { sku: "EXTRA-BELOW-RP-2", available: 2, reorderPoint: 25 });
+    addExtraStockVariant(fixture, { sku: "EXTRA-BELOW-RP-3", available: 1, reorderPoint: 15 });
+    fixture.inventoryLevel.push({
+      id: "lvl_rival_extra",
+      storeId: RIVAL_STORE_ID,
+      variantId: fixture.productVariant.find((v) => v.storeId === RIVAL_STORE_ID)?.id,
+      locationId: "loc_rival",
+      available: 0,
+      reserved: 0,
+      reorderPoint: 500,
+    });
+
+    const { client, calls } = createStatefulClient(fixture);
+
+    const activeDemoVariantIds = new Set(
+      fixture.productVariant
+        .filter(
+          (v) =>
+            v.storeId === DEMO_STORE_ID &&
+            fixture.product.some(
+              (p) => p.id === v.productId && p.status === "ACTIVE" && p.storeId === DEMO_STORE_ID,
+            ),
+        )
+        .map((v) => v.id),
+    );
+    const stockByVariant = new Map<string, { available: number; reorderPoint: number }>();
+    for (const level of fixture.inventoryLevel) {
+      if (!activeDemoVariantIds.has(level.variantId)) continue;
+      const current = stockByVariant.get(level.variantId) ?? { available: 0, reorderPoint: 0 };
+      current.available += level.available;
+      current.reorderPoint += level.reorderPoint;
+      stockByVariant.set(level.variantId, current);
+    }
+    const skuForVariant = (variantId: string) =>
+      fixture.productVariant.find((v) => v.id === variantId)?.sku as string;
+    const expectedBelowSkus = [...stockByVariant.entries()]
+      .filter(([, s]) => s.available < s.reorderPoint)
+      .map(([id]) => skuForVariant(id));
+    const expectedNotBelowSkus = [...stockByVariant.entries()]
+      .filter(([, s]) => s.available >= s.reorderPoint)
+      .map(([id]) => skuForVariant(id));
+
+    assert.ok(expectedBelowSkus.includes("HEALTHY-BELOW-RP"));
+    assert.ok(expectedBelowSkus.length >= 4, "fixture should have multiple below-reorder-point SKUs to truncate");
+
+    const single = (
+      await executeAssistantTool("get_inventory_by_sku", { sku: "HEALTHY-BELOW-RP" }, client)
+    ).output as Row;
+    assert.equal(single.stockStatus, "Healthy");
+    assert.equal(single.availableQuantity, 50);
+    assert.equal(single.reorderPoint, 80);
+    assert.equal(single.belowReorderPoint, true);
+
+    const defaultAlerts = (
+      await executeAssistantTool("get_low_stock_alerts", {}, client)
+    ).output as Row;
+    assert.equal(
+      defaultAlerts.rows.some((r: Row) => r.sku === "HEALTHY-BELOW-RP"),
+      false,
+      "Healthy below-reorder-point SKU is not a default Critical/Low alert",
+    );
+    assert.equal(defaultAlerts.total, defaultAlerts.rows.length);
+    assert.equal(defaultAlerts.returned, defaultAlerts.rows.length);
+    assert.equal(defaultAlerts.truncated, false);
+
+    const callsBeforeFiltered = calls.length;
+    const filtered = await executeAssistantTool(
+      "get_low_stock_alerts",
+      { belowReorderPoint: true, limit: 50 },
+      client,
+    );
+    assert.equal(filtered.isError, false);
+    const filteredOut = filtered.output as Row;
+    const filteredSkus = filteredOut.rows.map((r: Row) => r.sku as string);
+    assert.equal(filteredOut.filter.belowReorderPoint, true);
+    assert.equal(filteredOut.total, expectedBelowSkus.length);
+    assert.equal(filteredOut.returned, expectedBelowSkus.length);
+    assert.equal(filteredOut.rows.length, filteredOut.total);
+    assert.equal(filteredOut.truncated, false);
+    assert.deepEqual(new Set(filteredSkus), new Set(expectedBelowSkus));
+    assert.ok(filteredSkus.includes("HEALTHY-BELOW-RP"));
+    assert.ok(!filteredSkus.includes("RIVAL-SKU-9"));
+    for (const row of filteredOut.rows) {
+      assert.equal(row.belowReorderPoint, true);
+      assert.equal(row.availableQuantity < row.reorderPoint, true);
+    }
+    const healthyRow = filteredOut.rows.find((r: Row) => r.sku === "HEALTHY-BELOW-RP");
+    assert.equal(healthyRow.stockStatus, "Healthy");
+
+    for (const call of calls.slice(callsBeforeFiltered)) {
+      if (call.model !== "store") {
+        assert.equal(call.args.where?.storeId, DEMO_STORE_ID);
+      }
+    }
+
+    const truncated = (
+      await executeAssistantTool(
+        "get_low_stock_alerts",
+        { belowReorderPoint: true, limit: 2 },
+        client,
+      )
+    ).output as Row;
+    assert.equal(truncated.total, expectedBelowSkus.length, "total must be full match count, not slice length");
+    assert.equal(truncated.returned, 2);
+    assert.equal(truncated.rows.length, 2);
+    assert.equal(truncated.truncated, true);
+
+    const notBelow = (
+      await executeAssistantTool(
+        "get_low_stock_alerts",
+        { belowReorderPoint: false, limit: 50 },
+        client,
+      )
+    ).output as Row;
+    assert.equal(notBelow.total, expectedNotBelowSkus.length);
+    assert.equal(notBelow.returned, expectedNotBelowSkus.length);
+    assert.equal(notBelow.truncated, false);
+    assert.ok(notBelow.rows.every((r: Row) => r.belowReorderPoint === false));
+    assert.ok(!notBelow.rows.some((r: Row) => r.sku === "HEALTHY-BELOW-RP"));
+
+    assertNoEmailsOrRivalData([single, defaultAlerts, filteredOut, truncated, notBelow]);
+  });
+
+  it("carries total and truncation metadata into chat when belowReorderPoint results are capped by limit", async () => {
+    const fixture = createFixture();
+    addExtraStockVariant(fixture, { sku: "BELOW-EXTRA-A", available: 1, reorderPoint: 10 });
+    addExtraStockVariant(fixture, { sku: "BELOW-EXTRA-B", available: 1, reorderPoint: 10 });
+    addExtraStockVariant(fixture, { sku: "BELOW-EXTRA-C", available: 1, reorderPoint: 10 });
+    const { client } = createStatefulClient(fixture);
+    const bodies: Row[] = [];
+    let seenTotal = 0;
+
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return makeGroqResponse({
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "t-filter",
+              type: "function",
+              function: {
+                name: "get_low_stock_alerts",
+                arguments: JSON.stringify({ belowReorderPoint: true, limit: 2 }),
+              },
+            },
+          ],
+        });
+      }
+      const toolMessage = body.messages.find((m: Row) => m.role === "tool");
+      const payload = JSON.parse(toolMessage.content);
+      assert.equal(payload.rows.length, 2);
+      assert.equal(payload.returned, 2);
+      assert.equal(payload.truncated, true);
+      assert.ok(payload.total > 2);
+      seenTotal = payload.total;
+      return makeGroqResponse({
+        role: "assistant",
+        content: `There are ${payload.total} SKUs below their reorder point in total. Showing ${payload.returned} of ${payload.total} (partial list, not complete).`,
+      });
+    };
+
+    const reply = await runMerchantAssistant(
+      { messages: [{ role: "user", content: "Which SKUs are below their reorder point?" }] },
+      { client, fetchImpl, apiKey: "test-key" },
+    );
+    assert.ok(seenTotal > 2);
+    assert.ok(reply.content.includes(`${seenTotal} SKUs`));
+    assert.ok(reply.content.includes("2 of"));
+    assert.equal(reply.toolResults[0].toolName, "get_low_stock_alerts");
   });
 
   it("top_selling_skus aggregates paid units and revenue per SKU over lastDays and sorts on the server", async () => {
@@ -1505,6 +1735,11 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
 
     const top2 = (await executeAssistantTool("top_selling_skus", { lastDays: 10, limit: 2 }, client)).output as Row;
     assert.deepEqual(top2.skus.map((s: Row) => s.sku), ["TOP-B", "TOP-A"]);
+    assert.equal(top2.total, 5);
+    assert.equal(top2.returned, 2);
+    assert.equal(top2.truncated, true);
+    assert.match(last10.dateRange, /\(inclusive\)$/);
+    assert.equal(last10.endDate, new Date(new Date(last10.to).getTime() - 1).toISOString().slice(0, 10));
 
     const defaults = (await executeAssistantTool("top_selling_skus", {}, client)).output as Row;
     assert.equal(defaults.lastDays, 30);
@@ -1568,8 +1803,8 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
         return true;
       },
     );
-    assert.equal(persistentAttempts, 3);
-    assert.deepEqual(persistentSleeps, [500, 500]);
+    assert.equal(persistentAttempts, 5);
+    assert.deepEqual(persistentSleeps, [500, 500, 500, 500]);
 
     const cappedSleeps: number[] = [];
     let cappedAttempts = 0;
@@ -1593,5 +1828,108 @@ describe("Merchant AI date windows, belowReorderPoint and top_selling_skus", () 
     });
     assert.equal(capped.content, "Recovered after long rate limit.");
     assert.deepEqual(cappedSleeps, [29250]);
+  });
+});
+
+describe("Merchant AI upstream tool_use_failed recovery", () => {
+  function toolUseFailureResponse(toolName = "get_low_stock_alerts", args = { belowReorderPoint: true, limit: 1000 }) {
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `Tool call validation failed: parameters for tool ${toolName} did not match schema`,
+          code: "tool_use_failed",
+          failed_generation: JSON.stringify({ name: toolName, arguments: args }),
+        },
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+  }
+
+  it("recovers from Groq tool_use_failed 400 by instructing schema-valid retries without executing invalid args", async () => {
+    const { client, calls } = createStatefulClient(createFixture());
+    const bodies: Row[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      if (bodies.length === 1) {
+        return toolUseFailureResponse();
+      }
+      if (bodies.length === 2) {
+        return toolCallResponse("fixed-1", "get_low_stock_alerts", {
+          belowReorderPoint: true,
+          limit: 50,
+        });
+      }
+      return makeGroqResponse({
+        role: "assistant",
+        content: "Recovered with valid tool arguments.",
+      });
+    };
+
+    const reply = await runMerchantAssistant(
+      {
+        messages: [
+          { role: "user", content: "List every SKU below its reorder point." },
+        ],
+      },
+      { client, fetchImpl, apiKey: "test-key" },
+    );
+
+    assert.equal(reply.content, "Recovered with valid tool arguments.");
+    assert.equal(bodies.length, 3);
+    assert.equal(reply.toolResults.length, 1);
+    assert.equal(reply.toolResults[0].isError, false);
+    const corrective = bodies[1].messages[bodies[1].messages.length - 1];
+    assert.equal(corrective.role, "system");
+    assert.match(corrective.content, /get_low_stock_alerts/);
+    assert.match(corrective.content, /limit is an integer 1–50/i);
+    assert.ok(!corrective.content.includes("1000"));
+    assert.ok(calls.length > 0);
+    for (const call of calls) {
+      assert.notEqual(call.args.limit, 1000);
+    }
+  });
+
+  it("bounds tool_use_failed recoveries and does not treat ordinary 400s as recoverable", async () => {
+    const { client } = createStatefulClient(createFixture());
+    let attempts = 0;
+    const alwaysFail: typeof fetch = async () => {
+      attempts += 1;
+      return toolUseFailureResponse();
+    };
+    await assert.rejects(
+      () =>
+        runMerchantAssistant(
+          { messages: [{ role: "user", content: "Force bad tool args" }] },
+          { client, fetchImpl: alwaysFail, apiKey: "test-key" },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof AppError);
+        assert.equal(error.status, 502);
+        return true;
+      },
+    );
+    assert.equal(attempts, 3);
+
+    let plainAttempts = 0;
+    const plain400: typeof fetch = async () => {
+      plainAttempts += 1;
+      return new Response(
+        JSON.stringify({ error: { code: "invalid_request_error", message: "bad request" } }),
+        { status: 400 },
+      );
+    };
+    await assert.rejects(
+      () =>
+        runMerchantAssistant(
+          { messages: [{ role: "user", content: "Trigger plain 400" }] },
+          { client, fetchImpl: plain400, apiKey: "test-key" },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof AppError);
+        assert.equal(error.status, 502);
+        return true;
+      },
+    );
+    assert.equal(plainAttempts, 1);
   });
 });
