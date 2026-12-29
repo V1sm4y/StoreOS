@@ -1,0 +1,369 @@
+{
+  "config": {
+    "horizon": 28,
+    "train_days": 337,
+    "total_days": 365,
+    "skus": 6,
+    "csv": "..\\original_baseline\\stock-management\\backend\\data\\demo_inventory.csv"
+  },
+  "total_runtime_s": 154.82543430000078,
+  "mean_runtime_s_per_sku": 25.80423905000013,
+  "peak_traced_memory_mb": 13.770159721374512,
+  "mean_metrics": {
+    "mae": 3.5779761904761904,
+    "rmse": 4.643590861314746,
+    "wape": 0.803593145982814,
+    "bias": 0.013113419804050508,
+    "mase_seasonal7": 0.7904366704005906,
+    "picoverage_p10_p90": 1.0,
+    "mean_interval_width": 41.07559523809524,
+    "runtime_s": 25.798309233330656
+  },
+  "median_metrics": {
+    "mae": 3.0232142857142854,
+    "rmse": 4.029820700083912,
+    "wape": 0.7229642275777186,
+    "bias": 0.0643722657602367,
+    "mase_seasonal7": 0.7637640449438201,
+    "picoverage_p10_p90": 1.0,
+    "mean_interval_width": 45.65535714285714,
+    "runtime_s": 26.895155750011327
+  },
+  "model_selection_counts": {
+    "Chronos-2": 0,
+    "LightGBM": 2,
+    "SARIMAX": 0,
+    "ETS": 0,
+    "TSB": 0,
+    "SBA": 4,
+    "null": 0
+  },
+  "by_category": {
+    "Beverage": {
+      "n": 2,
+      "wape": 0.3764515740070863,
+      "bias": -0.0017915113065093552,
+      "coverage": 1.0
+    },
+    "Hardware": {
+      "n": 1,
+      "wape": 0.7335689045936394,
+      "bias": 0.27773851590106,
+      "coverage": 1.0
+    },
+    "MRO / Parts": {
+      "n": 1,
+      "wape": 1.8727272727272728,
+      "bias": -0.527272727272727,
+      "coverage": 1.0
+    },
+    "Office": {
+      "n": 1,
+      "wape": 0.7500000000000002,
+      "bias": 0.36999999999999994,
+      "coverage": 1.0
+    },
+    "Seasonal overlay": {
+      "n": 1,
+      "wape": 0.7123595505617977,
+      "bias": -0.0382022471910112,
+      "coverage": 1.0
+    }
+  },
+  "records": [
+    {
+      "mae": 5.128571428571428,
+      "rmse": 6.6664404723531865,
+      "wape": 0.4022408963585434,
+      "bias": 0.1669467787114846,
+      "mase_seasonal7": 0.8703030303030301,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 48.114285714285714,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0101",
+      "category": "Beverage",
+      "demand_class": "Smooth",
+      "selected_model": "LightGBM",
+      "wape_backtest": {
+        "Chronos-2": 0.4460737937559129,
+        "LightGBM": 0.31577501739501823,
+        "SARIMAX": 0.3913781836550409,
+        "ETS": 0.4449457940035972,
+        "TSB": 0.4177872805303639,
+        "SBA": 0.43698026990994593
+      },
+      "score": {
+        "Chronos-2": 55.4,
+        "LightGBM": 68.4,
+        "SARIMAX": 60.9,
+        "ETS": 55.5,
+        "TSB": 58.2,
+        "SBA": 56.3
+      },
+      "justification": "LightGBM gradient-boosted regressor (lag features) achieved the highest walk-forward backtest accuracy (score 68.4/100) on this SKU's continuous, stable demand.",
+      "replenishment": {
+        "current_stock": 0,
+        "on_order_stock": 0,
+        "inventory_position": 0,
+        "lead_time_days": 2,
+        "lead_time_demand": 20.6,
+        "service_level_z": 1.65,
+        "safety_stock": 15,
+        "reorder_point": 36,
+        "unrounded_order": 313,
+        "pack_size": 12,
+        "recommended_cases": 27,
+        "recommended_order": 324,
+        "status": "Critical"
+      },
+      "runtime_s": 27.685423299961258,
+      "history_days": 337
+    },
+    {
+      "mae": 2.1428571428571432,
+      "rmse": 2.84554790104522,
+      "wape": 0.7500000000000002,
+      "bias": 0.36999999999999994,
+      "mase_seasonal7": 0.7500000000000001,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 20.803571428571434,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0202",
+      "category": "Office",
+      "demand_class": "Lumpy",
+      "selected_model": "SBA",
+      "wape_backtest": {
+        "Chronos-2": 1.1802721088435373,
+        "LightGBM": 1.5248795415513465,
+        "SARIMAX": 1.2873420799749733,
+        "ETS": 1.3287050795813977,
+        "TSB": 1.2275775336162373,
+        "SBA": 1.1264276023756632
+      },
+      "score": {
+        "Chronos-2": 0.0,
+        "LightGBM": 0.0,
+        "SARIMAX": 0.0,
+        "ETS": 0.0,
+        "TSB": 0.0,
+        "SBA": 0.0
+      },
+      "justification": "SBA (Syntetos-Boylan Approximation) intermittent-demand model achieved the highest walk-forward backtest accuracy (score 0.0/100) on this SKU's sparse demand with highly variable order quantities. Tie-break applied: TSB (Teunter-Syntetos-Babai) intermittent-demand model scored 0.0/100 (within 1 pt of SBA); SBA preferred as the simpler model.",
+      "replenishment": {
+        "current_stock": 0,
+        "on_order_stock": 0,
+        "inventory_position": 0,
+        "lead_time_days": 7,
+        "lead_time_demand": 12.6,
+        "service_level_z": 1.65,
+        "safety_stock": 14,
+        "reorder_point": 27,
+        "unrounded_order": 65,
+        "pack_size": 12,
+        "recommended_cases": 6,
+        "recommended_order": 72,
+        "status": "Critical"
+      },
+      "runtime_s": 27.16562280000653,
+      "history_days": 337
+    },
+    {
+      "mae": 7.414285714285713,
+      "rmse": 9.256889326334196,
+      "wape": 0.7335689045936394,
+      "bias": 0.27773851590106,
+      "mase_seasonal7": 0.7775280898876402,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 72.36071428571428,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0303",
+      "category": "Hardware",
+      "demand_class": "Erratic",
+      "selected_model": "SBA",
+      "wape_backtest": {
+        "Chronos-2": 0.8482142857142859,
+        "LightGBM": 0.8753165769958897,
+        "SARIMAX": 0.9045244014365452,
+        "ETS": 0.9499885294859732,
+        "TSB": 0.8280146200658407,
+        "SBA": 0.7830640918540717
+      },
+      "score": {
+        "Chronos-2": 15.2,
+        "LightGBM": 12.5,
+        "SARIMAX": 9.5,
+        "ETS": 5.0,
+        "TSB": 17.2,
+        "SBA": 21.7
+      },
+      "justification": "SBA (Syntetos-Boylan Approximation) intermittent-demand model achieved the highest walk-forward backtest accuracy (score 21.7/100) on this SKU's high-frequency demand with volatile basket sizes.",
+      "replenishment": {
+        "current_stock": 0,
+        "on_order_stock": 0,
+        "inventory_position": 0,
+        "lead_time_days": 12,
+        "lead_time_demand": 87.6,
+        "service_level_z": 1.96,
+        "safety_stock": 75,
+        "reorder_point": 163,
+        "unrounded_order": 280,
+        "pack_size": 6,
+        "recommended_cases": 47,
+        "recommended_order": 282,
+        "status": "Critical"
+      },
+      "runtime_s": 26.624688700016122,
+      "history_days": 337
+    },
+    {
+      "mae": 0.7357142857142858,
+      "rmse": 1.0330260679880527,
+      "wape": 1.8727272727272728,
+      "bias": -0.527272727272727,
+      "mase_seasonal7": 0.980952380952381,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 10.48571428571429,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0404",
+      "category": "MRO / Parts",
+      "demand_class": "Lumpy",
+      "selected_model": "SBA",
+      "wape_backtest": {
+        "Chronos-2": 1.4404761904761907,
+        "LightGBM": 1.0562631281910777,
+        "SARIMAX": 1.7521218977599415,
+        "ETS": 1.4313728845156797,
+        "TSB": 1.6288053327627783,
+        "SBA": 2.0296138784647257
+      },
+      "score": {
+        "Chronos-2": 0.0,
+        "LightGBM": 0.0,
+        "SARIMAX": 0.0,
+        "ETS": 0.0,
+        "TSB": 0.0,
+        "SBA": 0.0
+      },
+      "justification": "SBA (Syntetos-Boylan Approximation) intermittent-demand model achieved the highest walk-forward backtest accuracy (score 0.0/100) on this SKU's sparse demand with highly variable order quantities. Tie-break applied: TSB (Teunter-Syntetos-Babai) intermittent-demand model scored 0.0/100 (within 1 pt of SBA); SBA preferred as the simpler model.",
+      "replenishment": {
+        "current_stock": 28,
+        "on_order_stock": 0,
+        "inventory_position": 28,
+        "lead_time_days": 23,
+        "lead_time_demand": 13.8,
+        "service_level_z": 2.33,
+        "safety_stock": 19,
+        "reorder_point": 33,
+        "unrounded_order": 8,
+        "pack_size": 1,
+        "recommended_cases": 8,
+        "recommended_order": 8,
+        "status": "Critical"
+      },
+      "runtime_s": 27.2815896999673,
+      "history_days": 337
+    },
+    {
+      "mae": 2.264285714285714,
+      "rmse": 3.1197527374548675,
+      "wape": 0.7123595505617977,
+      "bias": -0.0382022471910112,
+      "mase_seasonal7": 0.7372093023255812,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 43.19642857142857,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0505",
+      "category": "Seasonal overlay",
+      "demand_class": "Erratic",
+      "selected_model": "SBA",
+      "wape_backtest": {
+        "Chronos-2": 1.0289115646258504,
+        "LightGBM": 0.957923865645653,
+        "SARIMAX": 1.0300484444753877,
+        "ETS": 0.992976204160773,
+        "TSB": 0.9965975674702454,
+        "SBA": 0.8892226259435764
+      },
+      "score": {
+        "Chronos-2": 0.0,
+        "LightGBM": 4.2,
+        "SARIMAX": 0.0,
+        "ETS": 0.7,
+        "TSB": 0.3,
+        "SBA": 11.1
+      },
+      "justification": "SBA (Syntetos-Boylan Approximation) intermittent-demand model achieved the highest walk-forward backtest accuracy (score 11.1/100) on this SKU's high-frequency demand with volatile basket sizes.",
+      "replenishment": {
+        "current_stock": 0,
+        "on_order_stock": 0,
+        "inventory_position": 0,
+        "lead_time_days": 8,
+        "lead_time_demand": 26.4,
+        "service_level_z": 1.28,
+        "safety_stock": 25,
+        "reorder_point": 52,
+        "unrounded_order": 118,
+        "pack_size": 6,
+        "recommended_cases": 20,
+        "recommended_order": 120,
+        "status": "Critical"
+      },
+      "runtime_s": 20.948424600006547,
+      "history_days": 337
+    },
+    {
+      "mae": 3.7821428571428575,
+      "rmse": 4.939888662712956,
+      "wape": 0.35066225165562914,
+      "bias": -0.17052980132450332,
+      "mase_seasonal7": 0.6266272189349114,
+      "picoverage_p10_p90": 1.0,
+      "mean_interval_width": 51.49285714285714,
+      "p10_breach_rate": 0.0,
+      "p90_breach_rate": 0.0,
+      "sku_id": "SKU-0606",
+      "category": "Beverage",
+      "demand_class": "Smooth",
+      "selected_model": "LightGBM",
+      "wape_backtest": {
+        "Chronos-2": 0.5542258788332087,
+        "LightGBM": 0.4925159529841892,
+        "SARIMAX": 0.514294511965963,
+        "ETS": 0.5349955707256252,
+        "TSB": 0.5316584509475835,
+        "SBA": 0.5012842973834003
+      },
+      "score": {
+        "Chronos-2": 44.6,
+        "LightGBM": 50.7,
+        "SARIMAX": 48.6,
+        "ETS": 46.5,
+        "TSB": 46.8,
+        "SBA": 49.9
+      },
+      "justification": "LightGBM gradient-boosted regressor (lag features) achieved the highest walk-forward backtest accuracy (score 50.7/100) on this SKU's continuous, stable demand.",
+      "replenishment": {
+        "current_stock": 0,
+        "on_order_stock": 0,
+        "inventory_position": 0,
+        "lead_time_days": 2,
+        "lead_time_demand": 25.5,
+        "service_level_z": 1.65,
+        "safety_stock": 16,
+        "reorder_point": 42,
+        "unrounded_order": 370,
+        "pack_size": 24,
+        "recommended_cases": 16,
+        "recommended_order": 384,
+        "status": "Critical"
+      },
+      "runtime_s": 25.08410630002618,
+      "history_days": 337
+    }
+  ]
+}
